@@ -1,5 +1,21 @@
 # 更新记录
 
+## 0.10.21 — 2026-12-03
+
+### 中文
+
+- 统一日、周、月和统计页的日期格式，跟随语言设置；自动模式支持德语日期，周标题遵循一周起始日。
+- 未配好同步时提供“设置同步”入口，区分账号、日历与 ICS 地址缺失；本地编辑及后台任务不会弹出配置窗口。
+- 增加 CalDAV 日历添加和编辑入口，校验名称与地址，拦截重复连接；取消和保存失败保留原配置。已有同步记录的连接地址受保护。
+- 补充中英文同步配置说明及离线回归检查。
+
+### English
+
+- Localize calendar headings and weekday labels across all views. Auto mode supports German dates; week headings respect the configured week start.
+- Add an accessible sync setup entry with distinct messages for missing account details, calendars, and ICS URLs. Local edits and background tasks do not open setup dialogs.
+- Add CalDAV calendar creation and editing, validate names and URLs, and reject duplicates. Cancelled or failed saves preserve configuration, and URLs with sync history stay protected.
+- Expand bilingual setup instructions and offline regression coverage.
+
 ## 0.10.20 — 2026-11-28
 
 ### 中文

@@ -20,6 +20,19 @@ Requires Obsidian 1.7.2 or later.
 - For sync, open the MyAgenda settings, choose your calendar provider, and select the calendars to include. iCloud requires an Apple app-specific password. You can also use MyAgenda with local events only.
 - To add events to a daily note, add the marker `> [!todo]+ todo` to a note named `YYYY-MM-DD.md` and enable automatic injection in the plugin settings. Use **Skip** beside an inserted task to hide that occurrence, or **Restore** to bring it back.
 
+## Calendar sync setup
+
+Click **Set up sync** in the agenda panel, or run **MyAgenda: Configure calendar sync**. The same controls are available in the plugin settings.
+
+- **Local only:** no account is needed. Events remain in your vault.
+- **iCloud:** enter your Apple Account and an app-specific password, click **Fetch calendars**, then select the calendars to sync.
+- **CalDAV:** enter the account and password for your calendar service. Click **Add CalDAV calendar** and provide a name, the URL of a specific calendar collection, and an optional category. A provider login page is not a calendar URL.
+- **ICS:** enter a subscription URL. ICS subscriptions are read-only.
+
+Missing account details, calendars, and subscription URLs have separate setup messages. Adding a connection does not itself start a sync. For a calendar that already has sync history, add a new connection to use a different URL; the old connection's event identities are preserved.
+
+Calendar dates follow the selected plugin language. **Auto** uses Obsidian's language for date labels, including German, while untranslated interface text falls back to English.
+
 ## 安装
 
 需要 Obsidian 1.7.2 或更高版本。
@@ -30,6 +43,19 @@ Requires Obsidian 1.7.2 or later.
 4. 在插件设置中配置日程文件夹及日历来源。iCloud 使用 App 专用密码。
 
 日程按月保存为 Markdown，同步元数据保存在日程文件夹内的 `.myagenda/journal.json`。账户设置保存在本机 `data.json`，该文件不应上传到仓库。
+
+## 配置日历同步
+
+点日程面板的“设置同步”，或执行“MyAgenda：配置日历同步”，即可打开连接设置。
+
+- **仅本地：** 不需要账号，仍可正常管理日程。
+- **iCloud：** 填写 Apple 账号和 App 专用密码，点击“获取日历列表”，再选择要同步的日历。
+- **CalDAV：** 填写日历服务账号及密码，点击“添加 CalDAV 日历”，填写名称、具体日历集合地址和可选分类。服务商登录页不是日历地址。
+- **ICS：** 填写订阅地址，订阅只读。
+
+新增连接不会立即发起同步。已有同步记录的连接保留原地址；如需使用其他地址，可新增连接，保留原日程关联。缺账号、缺日历和缺订阅地址会分别提示。本地模式下编辑日程不会反复弹出配置窗口。
+
+日期显示跟随插件语言。“自动”可使用 Obsidian 的德语等日期格式；尚未翻译的按钮文案回退到英文。
 
 ## 日记注入
 

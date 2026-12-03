@@ -1,8 +1,8 @@
 /** 五个视图:日程流(按天)/ 日时间网格 / 周网格 / 月网格 / 统计。 */
-import { t, getLang } from "../l10n/strings";
+import { t, getDateLocale } from "../l10n/strings";
 import type { CalendarEvent } from "../model/event";
 import { expandOccurrences, type Occurrence } from "../core/occurrences";
-import { startOfDay, addDays, dateKey, startOfWeek, type WeekStartDay, parseLocal } from "../kernel/dates";
+import { startOfDay, addDays, dateKey, startOfWeek, weekdayLabels, type WeekStartDay, parseLocal } from "../kernel/dates";
 import { categoryColor } from "./palette";
 import { renderTimeGrid, renderAllDaySection } from "./time-grid";
 const DND_TYPE = "application/x-ag2-occ";
@@ -33,7 +33,7 @@ function eventRow(occ: Occurrence, deps: ViewDeps, showDate: boolean, highlight?
   row.addEventListener("click", () => deps.onOpen(occ));
   const when = createDiv({ cls: "ag2-event-when" + (showDate ? "" : " ag2-when-timeonly") });
   if (showDate) {
-    const d = createSpan({ cls: "ag2-event-date", text: dayShort(parseLocal(occ.start), getLang() === "zh") });
+    const d = createSpan({ cls: "ag2-event-date", text: dayShort(parseLocal(occ.start)) });
     when.appendChild(d);
   }
   const time = createSpan({
@@ -75,11 +75,10 @@ function colorSoft(cat: string): string {
   return `rgba(${r},${g},${b},0.15)`;
 }
 
-function dayShort(d: Date, zh: boolean): string {
-  const w = zh
-    ? ["日", "一", "二", "三", "四", "五", "六"][d.getDay()]
-    : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()];
-  return zh ? `${d.getMonth() + 1}月${d.getDate()}日 周${w}` : `${d.getMonth() + 1}/${d.getDate()} (${w})`;
+function dayShort(d: Date): string {
+  const locale = getDateLocale();
+  if (locale.toLowerCase().startsWith("zh")) return `${d.getMonth() + 1}月${d.getDate()}日 周${["日", "一", "二", "三", "四", "五", "六"][d.getDay()]}`;
+  return new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", weekday: "short", calendar: "gregory" }).format(d);
 }
 
 /** ① 日程流:按天分组(今天/明天/日期)。 */
@@ -122,7 +121,7 @@ export function renderAgendaStream(container: HTMLElement, events: CalendarEvent
   const tomorrowK = key(addDays(startOfDay(today), 1));
   for (const [k, list] of [...byDay.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     const group = container.createDiv({ cls: "ag2-daygroup" });
-    const label = k === key(startOfDay(today)) ? t("panel.today") : k === tomorrowK ? t("panel.tomorrow") : dayShort(parseLocal(k), getLang() === "zh");
+    const label = k === key(startOfDay(today)) ? t("panel.today") : k === tomorrowK ? t("panel.tomorrow") : dayShort(parseLocal(k));
     const header = group.createDiv({ cls: "ag2-dayheader" });
     header.createDiv({ cls: "ag2-daylabel", text: label });
     header.createDiv({ cls: "ag2-daycount", text: String(list.length) });
@@ -178,7 +177,7 @@ export function renderMonthView(container: HTMLElement, events: CalendarEvent[],
   const a = deps.anchor;
   const first = new Date(a.getFullYear(), a.getMonth(), 1);
   const gridStart = startOfWeek(first, deps.weekStartDay);
-  const labels = t("weekday.short").split(",");
+  const labels = weekdayLabels(getDateLocale());
   const head = container.createDiv({ cls: "ag2-monthhead" });
   const dow0 = deps.weekStartDay === 0 ? 0 : 1;
   for (let i = 0; i < 7; i++) head.createDiv({ cls: "ag2-monthdow", text: labels[(dow0 + i) % 7] });
@@ -192,7 +191,7 @@ export function renderMonthView(container: HTMLElement, events: CalendarEvent[],
     byDay.set(k, list);
   }
   const previousMonthEnd = addDays(first, -1).getTime();
-  const monthLabel = new Intl.DateTimeFormat(getLang(), { month: "short" });
+  const monthLabel = new Intl.DateTimeFormat(getDateLocale(), { month: "short" });
   for (let i = 0; i < 42; i++) {
     const day = addDays(gridStart, i);
     const cell = grid.createDiv({ cls: "ag2-monthcell" });
@@ -347,7 +346,7 @@ export function renderStatsView(container: HTMLElement, events: CalendarEvent[],
     const bMax = Math.max(...busiest.map(([, n]) => n));
     for (const [k, n] of busiest) {
       const row = busy.createDiv({ cls: "ag2-bar" });
-      row.createDiv({ cls: "ag2-bar-label", text: dayShort(parseLocal(k), getLang() === "zh") });
+      row.createDiv({ cls: "ag2-bar-label", text: dayShort(parseLocal(k)) });
       const track = row.createDiv({ cls: "ag2-bar-track" });
       const fill = track.createDiv({ cls: "ag2-bar-fill" });
       fill.style.width = `${(n / bMax) * 100}%`;

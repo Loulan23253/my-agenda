@@ -197,3 +197,12 @@ export function resolveLang(s: Settings, obsidianLocale: string | undefined): La
   if (s.lang !== "auto") return s.lang;
   return obsidianLocale?.toLowerCase().startsWith("zh") ? "zh" : "en";
 }
+
+/** UI text falls back to English; automatic date labels can still use the app locale. */
+export function resolveDateLocale(s: Settings, obsidianLocale: string | undefined): string {
+  const candidate = (s.lang === "auto" ? obsidianLocale || "en" : s.lang).trim().replace(/_/g, "-");
+  try {
+    if (Intl.DateTimeFormat.supportedLocalesOf([candidate]).length) return Intl.getCanonicalLocales(candidate)[0];
+  } catch { /* An invalid app locale must not prevent the calendar from opening. */ }
+  return resolveLang(s, obsidianLocale);
+}

@@ -2,8 +2,8 @@
  * 迷你日历(日视图侧栏):双月堆叠、事件圆点、今天描圈、选中填充。
  * 用 Obsidian createDiv 助手构建,点击日期由面板接管导航。
  */
-import { t, getLang } from "../l10n/strings";
-import { addDays, dateKey, startOfWeek, type WeekStartDay } from "../kernel/dates";
+import { getDateLocale } from "../l10n/strings";
+import { addDays, dateKey, startOfWeek, formatTitle, weekdayLabels, type WeekStartDay } from "../kernel/dates";
 
 export interface MiniCalOptions {
   /** 所选日期(高亮)。 */
@@ -16,8 +16,6 @@ export interface MiniCalOptions {
   months?: number;
 }
 
-const MONTHS_EN = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-
 export function renderMiniCal(container: HTMLElement, opts: MiniCalOptions): void {
   const count = Math.max(1, opts.months ?? 2);
   const todayK = dateKey(opts.today);
@@ -29,14 +27,12 @@ export function renderMiniCal(container: HTMLElement, opts: MiniCalOptions): voi
 
     const head = createDiv({
       cls: "ag2-minical-head",
-      text: getLang() === "zh"
-        ? `${first.getFullYear()}年${first.getMonth() + 1}月`
-        : `${MONTHS_EN[first.getMonth()]} ${first.getFullYear()}`,
+      text: formatTitle("month", first, getDateLocale()),
     });
     wrap.appendChild(head);
 
     const grid = createDiv({ cls: "ag2-minical-grid" });
-    const labels = t("weekday.short").split(",");
+    const labels = weekdayLabels(getDateLocale());
     const order = opts.weekStartDay === 0 ? labels : [...labels.slice(1), labels[0]];
     for (const l of order) {
       const dow = createDiv({ cls: "ag2-minical-dow", text: l });

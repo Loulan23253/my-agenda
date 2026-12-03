@@ -49,16 +49,23 @@ export function shiftAnchor(tab: string, anchor: Date, dir: 1 | -1, weekStartDay
   }
   return addDays(anchor, dir);
 }
-export function formatTitle(tab: string, anchor: Date, lang: string): string {
-  if (tab === "month" || tab === "stats") return `${anchor.getFullYear()}年${anchor.getMonth() + 1}月`;
+export function formatTitle(tab: string, anchor: Date, locale: string, weekStartDay: WeekStartDay = 1): string {
+  const format = (date: Date, options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(locale, { calendar: "gregory", ...options }).format(date);
+  if (tab === "month" || tab === "stats") return format(anchor, { year: "numeric", month: "long" });
   if (tab === "week") {
-    const end = addDays(startOfWeek(anchor, 1), 6);
-    const zh = lang === "zh";
-    const a = `${anchor.getMonth() + 1}月${anchor.getDate()}日`;
-    const b = `${end.getMonth() + 1}月${end.getDate()}日`;
-    return zh ? `${a} – ${b}` : `${anchor.getMonth() + 1}/${anchor.getDate()} – ${end.getMonth() + 1}/${end.getDate()}`;
+    const first = startOfWeek(anchor, weekStartDay);
+    const end = addDays(first, 6);
+    const options: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
+    if (first.getFullYear() !== end.getFullYear()) options.year = "numeric";
+    return `${format(first, options)} – ${format(end, options)}`;
   }
-  return `${anchor.getFullYear()}年${anchor.getMonth() + 1}月${anchor.getDate()}日`;
+  return format(anchor, { year: "numeric", month: "long", day: "numeric" });
+}
+
+export function weekdayLabels(locale: string): string[] {
+  if (locale.toLowerCase().startsWith("zh")) return ["日", "一", "二", "三", "四", "五", "六"];
+  const formatter = new Intl.DateTimeFormat(locale, { weekday: "short", calendar: "gregory" });
+  return Array.from({ length: 7 }, (_, i) => formatter.format(new Date(2024, 0, 7 + i)));
 }
 
 /**

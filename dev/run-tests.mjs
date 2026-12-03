@@ -11,7 +11,7 @@ const req = createRequire(import.meta.url);
 const output = fs.mkdtempSync(path.join(os.tmpdir(), 'myagenda-tests-'));
 let failed = false;
 try {
-  for (const name of ['selftest', ...Array.from({ length: 13 }, (_, i) => `selftest${i + 2}`), 'verify-audit']) {
+  for (const name of ['selftest', ...Array.from({ length: 14 }, (_, i) => `selftest${i + 2}`), 'verify-audit']) {
     const entry = path.join(root, 'dev', `${name}.mts`);
     const outfile = path.join(output, `${name}.mjs`);
     await esbuild.build({

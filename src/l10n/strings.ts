@@ -1,6 +1,23 @@
 export type Lang = "zh" | "en";
 
 const ZH = {
+  "settings.linkedCalendarUrl": "这个日历已有同步记录。如需连接其他地址，请新增日历；原有日程会保留。",
+  "settings.password.caldav": "密码或应用专用密码",
+  "settings.calendarName": "日历名称",
+  "settings.editCalendar": "编辑日历连接",
+  "settings.addCalendar": "添加 CalDAV 日历",
+  "settings.icsHelp": "填写 ICS 订阅地址。订阅只读，不会向该来源上传本地修改。",
+  "settings.caldavHelp": "填写具体日历集合的 CalDAV 地址，不是服务商的登录页或账户首页。",
+  "settings.icloudHelp": "填写 Apple 账号和 App 专用密码，点击“获取日历列表”，再选择需要同步的日历。",
+  "settings.provider.localHelp": "当前仅在本地管理日程。选择 iCloud、CalDAV 或 ICS 后即可填写连接信息。",
+  "settings.provider.help": "选择要连接的日历服务；仅本地模式也可以正常管理日程。",
+  "notice.duplicateCalendar": "已存在相同名称或地址的日历，请编辑已有日历。",
+  "notice.needCalendarName": "请填写日历名称。",
+  "notice.invalidSyncUrl": "请填写完整的 http:// 或 https:// 日历地址。",
+  "notice.needIcsUrl": "请填写 ICS 订阅地址。",
+  "notice.needCalendars": "请添加并启用至少一个日历；iCloud 可先获取日历列表。",
+  "cmd.configureSync": "配置日历同步",
+  "panel.configureSync": "设置同步",
   "panel.title": "日程",
   "panel.today": "今天",
   "panel.tomorrow": "明天",
@@ -53,7 +70,7 @@ const ZH = {
   "notice.needCreds": "请先在设置中填写账号与 App 专用密码",
   "notice.discoverDone": "发现 {n} 个可写日历",
   "notice.discoverFail": "发现失败:{msg}",
-  "notice.noProvider": "未配置同步方式",
+  "notice.noProvider": "当前为本地模式，请选择同步方式并完成日历配置。",
   "notice.incomplete": "同步信息不完整,请检查设置",
   "notice.unreadableEventBlocks": "有 {n} 个日程块无法解析。请查看 {file} 中的「{heading}」。完整列表见 MyAgenda 设置里的「月度笔记检查」。",
   "months.title": "月度笔记检查",
@@ -132,14 +149,14 @@ const ZH = {
   "settings.defaultReminder": "默认提醒(分钟,-1 关)",
   "settings.debug": "调试日志",
   "settings.provider": "同步方式",
-  "settings.provider.none": "不同步",
+  "settings.provider.none": "仅本地（不同步）",
   "settings.provider.icloud": "iCloud",
   "settings.provider.caldav": "CalDAV",
   "settings.provider.ics": "ICS 订阅(只读)",
   "settings.user": "账号",
   "settings.password": "App 专用密码",
   "settings.calUrl": "日历地址",
-  "settings.calendars": "日历列表(发现后管理)",
+  "settings.calendars": "日历列表",
   "settings.fetchCalendars": "获取日历列表",
   "settings.conflictPolicy": "冲突时",
   "settings.conflictPolicy.ask": "询问我",
@@ -227,6 +244,23 @@ const ZH = {
 };
 
 const EN: Partial<Record<keyof typeof ZH, string>> = {
+  "settings.linkedCalendarUrl": "This calendar has sync history. Add a new calendar to use a different URL; existing events are preserved.",
+  "settings.password.caldav": "Password or app password",
+  "settings.calendarName": "Calendar name",
+  "settings.editCalendar": "Edit calendar connection",
+  "settings.addCalendar": "Add CalDAV calendar",
+  "settings.icsHelp": "Enter an ICS subscription URL. Subscriptions are read-only and do not upload local changes.",
+  "settings.caldavHelp": "Use the CalDAV URL of a specific calendar collection, not the provider login or account page.",
+  "settings.icloudHelp": "Enter your Apple Account and an app-specific password, then fetch the calendar list and select calendars to sync.",
+  "settings.provider.localHelp": "Events are currently managed locally. Choose iCloud, CalDAV or ICS to enter connection details.",
+  "settings.provider.help": "Choose the calendar service to connect. Local-only mode also works without sync.",
+  "notice.duplicateCalendar": "A calendar with this name or URL already exists. Edit the existing calendar instead.",
+  "notice.needCalendarName": "Enter a calendar name.",
+  "notice.invalidSyncUrl": "Enter a complete http:// or https:// calendar URL.",
+  "notice.needIcsUrl": "Enter an ICS subscription URL.",
+  "notice.needCalendars": "Add and enable at least one calendar. For iCloud, fetch the calendar list first.",
+  "cmd.configureSync": "Configure calendar sync",
+  "panel.configureSync": "Set up sync",
   "panel.title": "Agenda",
   "panel.today": "Today",
   "panel.tomorrow": "Tomorrow",
@@ -312,7 +346,7 @@ const EN: Partial<Record<keyof typeof ZH, string>> = {
   "notice.needCreds": "Fill in account and app-specific password in settings first",
   "notice.discoverDone": "Found {n} writable calendar(s)",
   "notice.discoverFail": "Discovery failed: {msg}",
-  "notice.noProvider": "No sync provider configured",
+  "notice.noProvider": "Local-only mode. Choose a sync provider to connect a calendar.",
   "notice.incomplete": "Sync settings incomplete — check settings",
   "notice.unreadableEventBlocks": "Could not read {n} event block(s). See “{heading}” in {file}. The full list is in Monthly note diagnostics in MyAgenda settings.",
   "months.title": "Monthly note diagnostics",
@@ -386,14 +420,14 @@ const EN: Partial<Record<keyof typeof ZH, string>> = {
   "settings.defaultReminder": "Default reminder (minutes, -1 off)",
   "settings.debug": "Debug logging",
   "settings.provider": "Provider",
-  "settings.provider.none": "Off",
+  "settings.provider.none": "Local only (no sync)",
   "settings.provider.icloud": "iCloud",
   "settings.provider.caldav": "CalDAV",
   "settings.provider.ics": "ICS subscription (read-only)",
   "settings.user": "Account",
   "settings.password": "App-specific password",
   "settings.calUrl": "Calendar URL",
-  "settings.calendars": "Calendars (managed after discovery)",
+  "settings.calendars": "Calendars",
   "settings.fetchCalendars": "Fetch calendar list",
   "settings.conflictPolicy": "On conflict",
   "settings.conflictPolicy.ask": "Ask me",
@@ -453,9 +487,12 @@ const EN: Partial<Record<keyof typeof ZH, string>> = {
 };
 
 let current: Lang = "zh";
-export function setLang(l: Lang): void {
+let dateLocale = "zh";
+export function setLang(l: Lang, locale: string = l): void {
   current = l;
+  dateLocale = locale;
 }
+export function getDateLocale(): string { return dateLocale; }
 export function getLang(): Lang {
   return current;
 }

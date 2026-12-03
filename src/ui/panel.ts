@@ -1,7 +1,8 @@
 import { ItemView, WorkspaceLeaf, setIcon } from "obsidian";
-import { t, getLang } from "../l10n/strings";
+import { t, getDateLocale } from "../l10n/strings";
 import type { CalendarEvent } from "../model/event";
 import type { Settings } from "../kernel/settings";
+import { syncConfigurationIssue } from "../kernel/sync-config";
 import { filterBySearch } from "./search";
 import { renderDateStrip } from "./date-strip";
 import { renderAgendaStream, renderDayView, renderWeekView, renderMonthView, renderStatsView } from "./views";
@@ -311,15 +312,15 @@ export class AgendaPanelView extends ItemView {
       void this.render();
     });
 
-    const lang = getLang();
+    const lang = getDateLocale();
     const title = titlebar.createDiv({ cls: "ag2-largetitle" });
     if (this.tab === "month") {
-      title.createSpan({ cls: "ag2-month-name", text: lang === "zh" ? `${this.anchor.getMonth() + 1}月` : this.anchor.toLocaleDateString(lang, { month: "long" }) });
+      title.createSpan({ cls: "ag2-month-name", text: this.anchor.toLocaleDateString(lang, { month: "long", calendar: "gregory" }) });
       title.createSpan({ cls: "ag2-month-year", text: String(this.anchor.getFullYear()) });
     } else {
       title.setText(isAtToday(this.tab, this.anchor, this.today(), this.weekStartDay()) && (this.tab === "agenda" || this.tab === "day")
         ? t("panel.today")
-        : formatTitle(this.tab, this.anchor, lang));
+        : formatTitle(this.tab, this.anchor, lang, this.weekStartDay()));
     }
 
     const nextBtn = titlebar.createDiv({ cls: "ag2-tb-arrow", text: "›" });
@@ -342,15 +343,22 @@ export class AgendaPanelView extends ItemView {
     const st = this.ctx.syncStatus();
     const ls = this.ctx.settings().lastSync;
     let label = st === "busy" ? t("panel.syncing") : st === "ok" ? t("panel.syncSuccess") : st === "fail" ? t("panel.syncError") : t("panel.sync");
-    if (ls && st !== "busy") {
+    const setupIssue = syncConfigurationIssue(this.ctx.settings());
+    if (setupIssue && st !== "busy") label = t("panel.configureSync");
+    if (!setupIssue && ls && st !== "busy") {
       const d = new Date(ls.at);
       label = (ls.ok ? "" : "⚠") + label + ` · ${pad(d.getHours())}:${pad(d.getMinutes())}`;
     }
     if (st === "busy") syncBtn.addClass("is-busy");
     syncBtn.createSpan({ text: label });
-    // 未配置同步源(provider=none)时禁用:置灰且不响应点击
-    if (this.ctx.provider() === "none") syncBtn.addClass("ag2-disabled");
-    else syncBtn.addEventListener("click", () => void this.ctx.syncNow());
+    syncBtn.setAttribute("role", "button");
+    syncBtn.setAttribute("tabindex", "0");
+    syncBtn.setAttribute("aria-label", label);
+    if (setupIssue) syncBtn.title = t(setupIssue);
+    syncBtn.addEventListener("click", () => void this.ctx.syncNow());
+    syncBtn.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void this.ctx.syncNow(); }
+    });
 
     const fab = titlebar.createDiv({ cls: "ag2-fab" });
     setIcon(fab, "plus");

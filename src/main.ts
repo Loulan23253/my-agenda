@@ -1,7 +1,8 @@
 import { Plugin, Modal, Notice, WorkspaceLeaf, TFile, TAbstractFile, MarkdownRenderChild, MarkdownView, getLanguage, requireApiVersion, editorInfoField } from "obsidian";
 import { isRecord } from "./model/record";
 import { setLang, t } from "./l10n/strings";
-import { resolveLang, sanitize, type Settings } from "./kernel/settings";
+import { resolveLang, resolveDateLocale, sanitize, type Settings } from "./kernel/settings";
+import { syncConfigurationIssue } from "./kernel/sync-config";
 import { SettingsTab } from "./kernel/settings-tab";
 import { VaultFileIO } from "./platform/io";
 import { parseMonthlyNote, blockToEvent, serializeBlock } from "./data/note-format";
@@ -58,6 +59,7 @@ export default class MyAgendaPluginV2 extends Plugin {
   private syncState: SyncStatus = "idle";
   private firedReminders = new Set<string>();
   private autoSyncTimer: number | null = null;
+  private syncSetupModal: Modal | null = null;
 
   async onload(): Promise<void> {
     this.settings = sanitize(await this.loadData());
@@ -71,7 +73,7 @@ export default class MyAgendaPluginV2 extends Plugin {
     this.storageFolder = this.settings.folder;
     this.notes = new MonthlyNoteStore(this.io, this.storageFolder, path => this.recordMonthActivity(path, "saved"));
     await this.loadJournal();
-    setLang(this.resolveLang());
+    setLang(this.resolveLang(), this.resolveCalendarLocale());
     setCategoryColors(this.settings.categoryColors);
     this.addSettingTab(new SettingsTab(this.app, this));
     this.registerInjectionControls();
@@ -109,6 +111,7 @@ export default class MyAgendaPluginV2 extends Plugin {
 
     this.addRibbonIcon("calendar-days", t("cmd.openPanel"), () => void this.openPanel());
     this.addCommand({ id: "open-panel", name: t("cmd.openPanel"), callback: () => void this.openPanel() });
+    this.addCommand({ id: "configure-sync", name: t("cmd.configureSync"), callback: () => this.openSyncSettings() });
     this.addCommand({ id: "sync-now", name: t("cmd.sync"), callback: () => void this.syncNow() });
     this.addCommand({ id: "audit-sync", name: "检查日历同步（只读）", callback: () => void this.auditSync() });
     this.addCommand({ id: "inject-daily", name: t("cmd.inject"), callback: () => void this.injectCommand() });
@@ -192,6 +195,13 @@ export default class MyAgendaPluginV2 extends Plugin {
     if (this.settings.lang !== "auto") return this.settings.lang;
     const locale = requireApiVersion("1.8.7") ? getLanguage() : document.documentElement.lang || navigator.language;
     return resolveLang(this.settings, locale);
+  }
+
+  private resolveCalendarLocale(): string {
+    const locale = this.settings.lang === "auto"
+      ? (requireApiVersion("1.8.7") ? getLanguage() : document.documentElement.lang || navigator.language)
+      : this.settings.lang;
+    return resolveDateLocale(this.settings, locale);
   }
 
   private registerInjectionControls(): void {
@@ -377,17 +387,34 @@ export default class MyAgendaPluginV2 extends Plugin {
     new Notice("只读检查完成，结果已保存到日程文件夹的 .myagenda/connection-check.json", 10000);
   }
 
-  private async syncNow(manual = true): Promise<void> {
+  openSyncSettings(): void {
+    if (this.syncSetupModal) return;
+    const modal = new Modal(this.app);
+    this.syncSetupModal = modal;
+    modal.titleEl.setText(`MyAgenda · ${t("panel.configureSync")}`);
+    modal.modalEl.addClass("ag2-sync-setup");
+    const settings = new SettingsTab(this.app, this);
+    settings.renderSyncSetup(modal.contentEl);
+    modal.onClose = () => { this.syncSetupModal = null; this.refreshPanels(); };
+    modal.open();
+  }
+
+  calendarHasSyncHistory(id: string): boolean {
+    return !!this.journal.calendars[id] || Object.values(this.journal.events).some(entry => entry.calendarId === id);
+  }
+
+  private async syncNow(manual = true, showSetup = manual): Promise<void> {
     if (this.syncInFlight) {
       new Notice(t("notice.syncRunning"));
       return;
     }
-    const routes = this.routes();
-    const isIcs = this.settings.provider === "ics" && this.settings.icsUrl;
-    if (this.settings.provider === "none" || (!routes.length && !isIcs)) {
-      new Notice(routes.length === 0 && !isIcs ? t("notice.noProvider") : t("notice.incomplete"));
+    const issue = syncConfigurationIssue(this.settings);
+    if (issue) {
+      if (manual && showSetup) { new Notice(t(issue)); this.openSyncSettings(); }
       return;
     }
+    const routes = this.routes();
+    const isIcs = this.settings.provider === "ics";
     this.syncInFlight = true;
     this.syncState = "busy";
     this.refreshPanels();
@@ -502,7 +529,7 @@ export default class MyAgendaPluginV2 extends Plugin {
     this.invalidate();
     this.refreshPanels();
     await this.refreshTodayInjection();
-    void this.syncNow();
+    void this.syncNow(true, false);
   }
 
   /** 启用日历的分类名(去重,按日历顺序)。 */
@@ -609,7 +636,7 @@ export default class MyAgendaPluginV2 extends Plugin {
     await this.saveJournal();
     this.invalidate();
     this.refreshPanels();
-    void this.syncNow();
+    void this.syncNow(true, false);
   }
 
   /** 停止同步某日历时,清空其在笔记中的现有日程(账本条目一并移除;iCloud 上保留)。 */
@@ -925,7 +952,7 @@ export default class MyAgendaPluginV2 extends Plugin {
   }
 
   applyLanguage(): void {
-    setLang(this.resolveLang());
+    setLang(this.resolveLang(), this.resolveCalendarLocale());
     setCategoryColors(this.settings.categoryColors);
     this.refreshPanels();
   }
@@ -983,6 +1010,8 @@ export default class MyAgendaPluginV2 extends Plugin {
     await super.saveData(data);
   }
   onunload(): void {
+    this.syncSetupModal?.close();
+    this.syncSetupModal = null;
     this.stopAutoSync();
     if (this.touchRefreshTimer !== null) {
       window.clearTimeout(this.touchRefreshTimer);

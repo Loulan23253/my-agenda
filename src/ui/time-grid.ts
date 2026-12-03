@@ -7,8 +7,8 @@
  * - 点击空白:按 30 分钟对齐新建
  * - 拖拽:块可纵向移动/底缘调长;周视图移动可跨列换天(幽灵跟随指针,30 分钟对齐提交)
  */
-import { t, getLang } from "../l10n/strings";
-import { dateKey, startOfDay, type WeekStartDay } from "../kernel/dates";
+import { t, getDateLocale } from "../l10n/strings";
+import { dateKey, startOfDay, weekdayLabels, type WeekStartDay } from "../kernel/dates";
 import { parseLocal, type Occurrence } from "../core/occurrences";
 import { categoryColor } from "./palette";
 
@@ -521,7 +521,7 @@ function endT2(occ: Occurrence): string {
 }
 
 function getColhead(d: Date): string {
-  const zh = getLang() === "zh";
-  const wd = zh ? ["日", "一", "二", "三", "四", "五", "六"][d.getDay()] : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()];
-  return zh ? `周${wd} ${d.getDate()}` : `${wd} ${d.getDate()}`;
+  const locale = getDateLocale();
+  const wd = weekdayLabels(locale)[d.getDay()];
+  return locale.toLowerCase().startsWith("zh") ? `周${wd} ${d.getDate()}` : `${wd} ${d.getDate()}`;
 }

@@ -573,3 +573,13 @@ body.is-mobile button.ag2-inject-action { min-height: 32px; padding: 0.25em 0.65
   .ag2-event-editor .ag2-row { grid-template-columns: 4em minmax(0, 1fr); gap: .35em; }
   .ag2-event-editor .ag2-editor-details { padding-inline: .35em; }
 }
+
+/* Connection setup uses the same fields in the panel and settings page. */
+.modal.ag2-sync-setup { width: min(680px, calc(100vw - 32px)); max-height: 88vh; }
+.ag2-sync-setup .modal-content { overflow-y: auto; }
+.ag2-sync-help { color: var(--text-muted); font-size: var(--font-ui-small); line-height: 1.6; }
+.ag2-sync-setup .setting-item-description { overflow-wrap: anywhere; }
+.ag2-sync-setup .setting-item-control input { min-width: 0; max-width: 100%; }
+.ag2-config-message { color: var(--text-error); font-size: var(--font-ui-small); line-height: 1.5; min-height: 1.5em; margin-top: 8px; }
+.ag2-calendar-config .setting-item-control { min-width: 0; }
+.ag2-calendar-config input { max-width: 100%; }

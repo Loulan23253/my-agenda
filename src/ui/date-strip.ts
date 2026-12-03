@@ -1,5 +1,5 @@
-import { t } from "../l10n/strings";
-import { addDays, startOfDay, type WeekStartDay } from "../kernel/dates";
+import { getDateLocale } from "../l10n/strings";
+import { addDays, startOfDay, weekdayLabels, type WeekStartDay } from "../kernel/dates";
 
 export interface DateStripOptions {
   anchor: Date;
@@ -24,7 +24,7 @@ export function renderDateStrip(container: HTMLElement, opts: DateStripOptions):
   const weekStart = startOfDay(opts.anchor);
   const first = addDays(weekStart, -((weekStart.getDay() - opts.weekStartDay + 7) % 7));
 
-  const labels = t("weekday.short").split(",");
+  const labels = weekdayLabels(getDateLocale());
   for (let i = 0; i < 7; i++) {
     const day = addDays(first, i);
     const k = key(day);

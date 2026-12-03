@@ -1,4 +1,7 @@
 import { requireApiVersion, App, PluginSettingTab, Setting, type SettingDefinitionItem, type SettingDefinitionGroup, type SettingGroupItem } from "obsidian";
+import { isCalendarUrl } from "./sync-config";
+import { CalendarConfigModal } from "../ui/calendar-config-modal";
+import type { CalendarConfig } from "./settings";
 import { askChoice } from "../ui/modals";
 import { setCategoryColors } from "../ui/palette";
 import { t } from "../l10n/strings";
@@ -39,110 +42,7 @@ export class SettingsTab extends PluginSettingTab {
         });
       });
 
-    new Setting(containerEl)
-      .setName(t("settings.provider"))
-      .addDropdown((d) => {
-        d.addOption("none", t("settings.provider.none"));
-        d.addOption("icloud", t("settings.provider.icloud"));
-        d.addOption("caldav", t("settings.provider.caldav"));
-        d.addOption("ics", t("settings.provider.ics"));
-        d.setValue(s.provider);
-        d.onChange(async (v) => {
-          s.provider = v as Settings["provider"];
-          await this.plugin.saveSettings();
-          this.renderLegacySettings();
-        });
-      });
-
-    new Setting(containerEl).setName(t("settings.user")).addText((x) =>
-      x.setValue(s.user).onChange(async (v) => {
-        s.user = v.trim();
-        await this.plugin.saveSettings();
-      }),
-    );
-
-    const pw = new Setting(containerEl).setName(t("settings.password"));
-    let pwVisible = false;
-    let pwText: import("obsidian").TextComponent | undefined;
-    const pwToggle = (btn: import("obsidian").ExtraButtonComponent) => {
-      btn.setIcon(pwVisible ? "eye-off" : "eye").setTooltip(pwVisible ? t("settings.password.hide") : t("settings.password.show"));
-    };
-    pw.addText((x) => {
-      x.inputEl.type = "password";
-      x.setValue(s.password).onChange(async (v) => {
-        s.password = v.trim();
-        await this.plugin.saveSettings();
-      });
-      pwText = x;
-    });
-    pw.addExtraButton((b) => {
-      pwToggle(b);
-      b.onClick(() => {
-        pwVisible = !pwVisible;
-        if (pwText) pwText.inputEl.type = pwVisible ? "text" : "password";
-        pwToggle(b);
-      });
-    });
-
-    if (s.provider === "icloud") {
-      new Setting(containerEl)
-        .setName(t("settings.calendars"))
-        .addExtraButton((b) =>
-          b.setIcon("search").setTooltip(t("settings.fetchCalendars")).onClick(() => void this.plugin.discover()),
-        );
-      for (const cal of s.calendars) {
-        const row = new Setting(containerEl).setName(cal.name || cal.url).setDesc(cal.url);
-        row.addText((x: import("obsidian").TextComponent) =>
-          x.setPlaceholder(t("settings.categoryPlaceholder")).setValue(cal.category).onChange(async (v) => {
-            cal.category = v.trim();
-            await this.plugin.saveSettings();
-          }),
-        );
-        row.addToggle((tg) =>
-          tg.setValue(cal.enabled).onChange(async (v) => {
-            if (v) {
-              cal.enabled = true;
-              await this.plugin.saveSettings();
-              this.renderLegacySettings();
-              return;
-            }
-            // 关闭同步:询问是否同时清空该日历在笔记中的现有日程(iCloud 上保留)
-            const choice = await askChoice(
-              this.app,
-              t("settings.cal.disable.title", { name: cal.name || cal.id }),
-              [
-                { value: "keep", label: t("settings.cal.disable.keep") },
-                { value: "clear", label: t("settings.cal.disable.clear") },
-              ],
-            );
-            if (choice === null) {
-              this.renderLegacySettings(); // 取消:回滚开关
-              return;
-            }
-            cal.enabled = false;
-            await this.plugin.saveSettings();
-            if (choice === "clear") await this.plugin.clearCalendarLocalEvents(cal);
-            this.renderLegacySettings();
-          }),
-        );
-        row.addExtraButton((b) =>
-          b.setIcon("trash").onClick(async () => {
-            s.calendars = s.calendars.filter((x) => x !== cal);
-            await this.plugin.saveSettings();
-            this.renderLegacySettings();
-          }),
-        );
-      }
-    }
-
-    if (s.provider === "ics") {
-      new Setting(containerEl).setName(t("settings.calUrl")).addText((x) =>
-        x.setValue(s.icsUrl).onChange(async (v) => {
-          s.icsUrl = v.trim();
-          await this.plugin.saveSettings();
-        }),
-      );
-    }
+    this.renderConnectionFields(containerEl, () => this.renderLegacySettings());
 
     new Setting(containerEl)
       .setName(t("settings.autoSync"))
@@ -342,6 +242,149 @@ export class SettingsTab extends PluginSettingTab {
     }
   }
 
+  renderSyncSetup(containerEl: HTMLElement): void {
+    containerEl.empty();
+    this.renderConnectionFields(containerEl, () => this.renderSyncSetup(containerEl));
+  }
+
+  private async saveConnection(): Promise<void> {
+    await this.plugin.saveSettings();
+    this.plugin.refreshPanels();
+  }
+
+  private editCalendar(existing: CalendarConfig | undefined, refresh: () => void): void {
+    const modal = new CalendarConfigModal(this.app, existing, async fields => {
+      const calendars = this.plugin.settings.calendars;
+      if (calendars.some(cal => cal !== existing && (cal.name === fields.name || (isCalendarUrl(cal.url) && new URL(cal.url).href === new URL(fields.url).href)))) {
+        throw new Error(t("notice.duplicateCalendar"));
+      }
+      const previous = existing ? { ...existing } : undefined;
+      const added = existing ?? { ...fields, id: crypto.randomUUID(), enabled: true };
+      if (existing) Object.assign(existing, fields);
+      else calendars.push(added);
+      try { await this.saveConnection(); }
+      catch (error) {
+        if (existing && previous) Object.assign(existing, previous);
+        else calendars.splice(calendars.indexOf(added), 1);
+        throw error;
+      }
+      refresh();
+    }, !!existing && this.plugin.calendarHasSyncHistory(existing.id));
+    this.plugin.register(() => modal.close());
+    modal.open();
+  }
+
+  private renderConnectionFields(containerEl: HTMLElement, refresh: () => void): void {
+    const s = this.plugin.settings;
+    new Setting(containerEl)
+      .setName(t("settings.provider")).setDesc(t("settings.provider.help"))
+      .addDropdown((d) => {
+        d.addOption("none", t("settings.provider.none"));
+        d.addOption("icloud", t("settings.provider.icloud"));
+        d.addOption("caldav", t("settings.provider.caldav"));
+        d.addOption("ics", t("settings.provider.ics"));
+        d.setValue(s.provider);
+        d.onChange(async (v) => {
+          s.provider = v as Settings["provider"];
+          await this.saveConnection();
+          refresh();
+        });
+      });
+
+    containerEl.createEl("p", { cls: "ag2-sync-help", text: t(s.provider === "none" ? "settings.provider.localHelp" : s.provider === "icloud" ? "settings.icloudHelp" : s.provider === "caldav" ? "settings.caldavHelp" : "settings.icsHelp") });
+
+    if (s.provider === "icloud" || s.provider === "caldav") {
+      new Setting(containerEl).setName(t("settings.user")).addText((x) =>
+        x.setValue(s.user).onChange(async (v) => {
+          s.user = v.trim();
+          await this.saveConnection();
+        }),
+      );
+
+      const pw = new Setting(containerEl).setName(t(s.provider === "caldav" ? "settings.password.caldav" : "settings.password"));
+      let pwVisible = false;
+      let pwText: import("obsidian").TextComponent | undefined;
+      const pwToggle = (btn: import("obsidian").ExtraButtonComponent) => {
+        btn.setIcon(pwVisible ? "eye-off" : "eye").setTooltip(pwVisible ? t("settings.password.hide") : t("settings.password.show"));
+      };
+      pw.addText((x) => {
+        x.inputEl.type = "password";
+        x.setValue(s.password).onChange(async (v) => {
+          s.password = v.trim();
+          await this.saveConnection();
+        });
+        pwText = x;
+      });
+      pw.addExtraButton((b) => {
+        pwToggle(b);
+        b.onClick(() => {
+          pwVisible = !pwVisible;
+          if (pwText) pwText.inputEl.type = pwVisible ? "text" : "password";
+          pwToggle(b);
+        });
+      });
+    }
+    if (s.provider === "icloud" || s.provider === "caldav") {
+      const calendars = new Setting(containerEl).setName(t("settings.calendars"));
+      if (s.provider === "icloud") calendars.addButton(b => b.setButtonText(t("settings.fetchCalendars")).onClick(() => void this.plugin.discover()));
+      else calendars.addButton(b => b.setButtonText(t("settings.addCalendar")).onClick(() => this.editCalendar(undefined, refresh)));
+      for (const cal of s.calendars) {
+        const row = new Setting(containerEl).setName(cal.name || cal.url).setDesc(cal.url);
+        if (s.provider === "caldav") row.addExtraButton(b => b.setIcon("pencil").setTooltip(t("settings.editCalendar")).onClick(() => this.editCalendar(cal, refresh)));
+        row.addText((x: import("obsidian").TextComponent) =>
+          x.setPlaceholder(t("settings.categoryPlaceholder")).setValue(cal.category).onChange(async (v) => {
+            cal.category = v.trim();
+            await this.saveConnection();
+          }),
+        );
+        row.addToggle((tg) =>
+          tg.setValue(cal.enabled).onChange(async (v) => {
+            if (v) {
+              cal.enabled = true;
+              await this.saveConnection();
+              refresh();
+              return;
+            }
+            // 关闭同步:询问是否同时清空该日历在笔记中的现有日程(iCloud 上保留)
+            const choice = await askChoice(
+              this.app,
+              t("settings.cal.disable.title", { name: cal.name || cal.id }),
+              [
+                { value: "keep", label: t("settings.cal.disable.keep") },
+                { value: "clear", label: t("settings.cal.disable.clear") },
+              ],
+            );
+            if (choice === null) {
+              refresh(); // 取消:回滚开关
+              return;
+            }
+            cal.enabled = false;
+            await this.saveConnection();
+            if (choice === "clear") await this.plugin.clearCalendarLocalEvents(cal);
+            refresh();
+          }),
+        );
+        row.addExtraButton((b) =>
+          b.setIcon("trash").onClick(async () => {
+            s.calendars = s.calendars.filter((x) => x !== cal);
+            await this.saveConnection();
+            refresh();
+          }),
+        );
+      }
+    }
+
+    if (s.provider === "ics") {
+      new Setting(containerEl).setName(t("settings.calUrl")).addText((x) =>
+        x.setValue(s.icsUrl).onChange(async (v) => {
+          s.icsUrl = v.trim();
+          await this.saveConnection();
+        }),
+      );
+    }
+
+  }
+
   // —— 1.13+ 声明式设置:注册进设置搜索;1.12 及以下仍走 display()。 ——
 
   private renderMonthActivity(setting: Setting): void {
@@ -358,20 +401,22 @@ export class SettingsTab extends PluginSettingTab {
     return [
       this.groupOf(t("settings.section.sync"), [
         { name: t("settings.lang"), control: { type: "dropdown", key: "lang", options: { auto: "Auto", zh: "简体中文", en: "English" } } },
-        { name: t("settings.provider"), control: { type: "dropdown", key: "provider", options: { none: t("settings.provider.none"), icloud: t("settings.provider.icloud"), caldav: t("settings.provider.caldav"), ics: t("settings.provider.ics") } } },
-        { name: t("settings.user"), control: { type: "text", key: "user" } },
+        { name: t("panel.configureSync"), desc: t("settings.provider.help"), render: setting => { setting.addButton(b => b.setButtonText(t("panel.configureSync")).onClick(() => this.plugin.openSyncSettings())); } },
+        { name: t("settings.provider"), desc: t("settings.provider.help"), control: { type: "dropdown", key: "provider", options: { none: t("settings.provider.none"), icloud: t("settings.provider.icloud"), caldav: t("settings.provider.caldav"), ics: t("settings.provider.ics") } } },
+        { name: t("settings.user"), visible: () => ["icloud", "caldav"].includes(this.plugin.settings.provider), control: { type: "text", key: "user" } },
         {
-          name: t("settings.password"),
+          name: t(this.plugin.settings.provider === "caldav" ? "settings.password.caldav" : "settings.password"),
+          visible: () => ["icloud", "caldav"].includes(this.plugin.settings.provider),
           searchable: false,
           render: (setting: Setting) => {
-            setting.setName(t("settings.password"));
+            setting.setName(t(this.plugin.settings.provider === "caldav" ? "settings.password.caldav" : "settings.password"));
             let visible = false;
             let pwText: import("obsidian").TextComponent | undefined;
             setting.addText((x) => {
               x.inputEl.type = "password";
               x.setValue(this.plugin.settings.password).onChange(async (v) => {
                 this.plugin.settings.password = v.trim();
-                await this.plugin.saveSettings();
+                await this.saveConnection();
               });
               pwText = x;
             });
@@ -396,6 +441,11 @@ export class SettingsTab extends PluginSettingTab {
             setting.setName(t("settings.calendars")).setDesc(this.plugin.settings.calendars.map((c) => `${c.enabled ? "☑" : "☐"} ${c.name || c.url}`).join("  ") || t("settings.calUrl"));
             setting.addExtraButton((b) => b.setIcon("search").setTooltip(t("settings.fetchCalendars")).onClick(() => void this.plugin.discover()));
           },
+        },
+        {
+          name: t("settings.addCalendar"),
+          visible: () => this.plugin.settings.provider === "caldav",
+          render: setting => { setting.setDesc(t("settings.caldavHelp")).addButton(b => b.setButtonText(t("panel.configureSync")).onClick(() => this.plugin.openSyncSettings())); },
         },
         {
           name: t("settings.calUrl"),
@@ -486,6 +536,13 @@ export class SettingsTab extends PluginSettingTab {
       if (requireApiVersion("1.13.0")) this.update();
       return;
     }
+    if (key === "provider") {
+      if (!["none", "icloud", "caldav", "ics"].includes(String(value))) return;
+      s.provider = value;
+      await this.saveConnection();
+      if (requireApiVersion("1.13.0")) this.update();
+      return;
+    }
     if (key === "autoSyncMinutes") { s.autoSyncMinutes = Number(value); await this.plugin.saveSettings(); this.plugin.restartAutoSync(); return; }
     if (key === "accent") { s.accent = value === "custom" ? "#007aff" : String(value); await this.plugin.saveSettings(); this.plugin.refreshPanels(); return; }
     if (key === "weekStart") { s.weekStart = value === "0" ? 0 : 1; await this.plugin.saveSettings(); this.plugin.refreshPanels(); return; }
@@ -498,6 +555,6 @@ export class SettingsTab extends PluginSettingTab {
       await this.plugin.saveSettings();
       return;
     }
-    if (key in s) { s[key] = value; await this.plugin.saveSettings(); }
+    if (key in s) { s[key] = value; await this.plugin.saveSettings(); if (["user", "password", "icsUrl"].includes(key)) this.plugin.refreshPanels(); }
   }
 }
