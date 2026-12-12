@@ -1,5 +1,41 @@
 # 更新记录
 
+## 0.10.22-dot.47 — 2026-12-12 本地测试版
+
+### 中文
+
+- 月历复用现有日期格和事件条，更新有变化的内容。刷新时保留搜索焦点和同日展开状态，点击和拖动使用最新日程。
+- 月份文件按实际内容复用解析结果，兼容旧版字段。每次读取独立生成日程对象，保留并发编辑和写入冲突检查。
+- 普通按年重复的日程直接定位到目标年份。2 月 29 日、复杂规则和超长事件继续走通用解析器。
+- 新增月份读取、周年日、时区、拖动和界面复用测试，扩展性能对照工具。
+
+### English
+
+- Reuse month cells and pills while refreshing event bindings, focus and expanded days.
+- Reuse parsed blocks for byte-identical monthly notes. Keep separate caller snapshots and fresh write checks.
+- Seek directly to simple annual recurrences. Keep leap days and complex rules on the general iterator.
+- Add differential tests and benchmarks for note loading, navigation and partial updates.
+
+## 0.10.22-dot.46 — 2026-12-12 本地测试版
+
+### 中文
+
+- 快速添加时，普通时间段后的书名号内可以包含日期或标签。例如“明天 9:00-10:00 《后天》”会安排在明天，标题保留《后天》。
+- 重开日记时按日程和重复实例识别已有任务。两条同名同时间的日程能分别保留，有身份标记的日程改名或改期后也能保留勾选和跳过状态。
+- 支持增量同步的 CalDAV 日历在首次全量读取前获取同步标记。远端删除遇到本地修改时询问用户，保留同一日程移到新地址的更新。
+- 常用每日、每周规则直接定位到可见日期，重复访问时复用最近的计算结果。按顺序合并分批读取的月份文件，提醒只展开需要检查的日程。
+- 修复部分时区夏令时切换时的跨日显示。全天日程附带按小时等不兼容规则时，保留已解析的实例并继续显示其他日程。
+- 保留 dot.45 的编辑器、拖动、重复例外、搜索、提醒、跨午夜视图刷新及 iCalendar 兼容性修复。
+
+### English
+
+- Preserve dates and tags inside Chinese book-title brackets after a clock range.
+- Match injected tasks by event and occurrence identity across reopens, edits and skips.
+- Bootstrap CalDAV incremental sync before the full read. Handle conflicting removals, moved resources and missing properties separately.
+- Seek into common daily and weekly series, reuse recent view results, bound concurrent month reads and skip events without alarms during polling.
+- Correct timed slices across midnight clock changes. Isolate incompatible subdaily recurrence on date-only imports.
+- Keep the dot.45 editing, search, reminder, calendar rendering and recurrence fixes.
+
 ## 0.10.21 — 2026-12-03
 
 ### 中文

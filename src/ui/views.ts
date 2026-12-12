@@ -1,21 +1,19 @@
 /** 五个视图:日程流(按天)/ 日时间网格 / 周网格 / 月网格 / 统计。 */
 import { t, getDateLocale } from "../l10n/strings";
 import type { CalendarEvent } from "../model/event";
-import { expandOccurrences, type Occurrence } from "../core/occurrences";
-import { startOfDay, addDays, dateKey, startOfWeek, weekdayLabels, type WeekStartDay, parseLocal } from "../kernel/dates";
+import { expandOccurrences, hasUsableRecurrence, type Occurrence } from "../core/occurrences";
+import { startOfDay, addDays, dateKey, startOfWeek, type WeekStartDay, parseLocal } from "../kernel/dates";
 import { categoryColor } from "./palette";
 import { renderTimeGrid, renderAllDaySection } from "./time-grid";
-const DND_TYPE = "application/x-ag2-occ";
-
-
 const key = dateKey;
 
 export interface ViewDeps {
+  matches?: (event: CalendarEvent) => boolean;
   onOpen(occ: Occurrence): void;
   today: Date;
   weekStartDay: WeekStartDay;
   anchor: Date;
-  onCreateAt(dateKeyStr: string, startHHMM?: string): void;
+  onCreateAt(dateKeyStr: string, startHHMM?: string, endHHMM?: string): void;
   onMove(occ: Occurrence, startsAt: string, endsAt: string): void;
   /** 月视图:把日程拖到目标日期(按天平移,保持时刻)。 */
   onMoveToDay(occ: Occurrence, toDay: Date): void;
@@ -105,8 +103,12 @@ function appendHighlighted(el: HTMLElement, text: string, query: string): void {
   }
 }
 
-export function renderAgendaStream(container: HTMLElement, events: CalendarEvent[], deps: ViewDeps, today: Date, highlight?: string): void {
-  const occs = expandOccurrences(events, startOfDay(today), addDays(startOfDay(today), 60));
+/** The relative group caption depends on the clock, never on the selected anchor. */
+export function agendaDayLabel(k: string, todayK: string, tomorrowK: string): string {
+  return k === todayK ? t("panel.today") : k === tomorrowK ? t("panel.tomorrow") : dayShort(parseLocal(k));
+}
+
+export function groupDays(occs: Occurrence[]): Map<string, Occurrence[]> {
   const byDay = new Map<string, Occurrence[]>();
   for (const o of occs) {
     const k = key(parseLocal(o.start));
@@ -114,16 +116,24 @@ export function renderAgendaStream(container: HTMLElement, events: CalendarEvent
     list.push(o);
     byDay.set(k, list);
   }
+  return byDay;
+}
+
+export function renderAgendaStream(container: HTMLElement, events: CalendarEvent[], deps: ViewDeps, today: Date, highlight?: string): void {
+  // The list follows navigation; “Today” and “Tomorrow” remain relative to the real local date.
+  const from = startOfDay(deps.anchor);
+  const occs = expandOccurrences(events, from, addDays(from, 60), true, deps.matches);
+  const byDay = groupDays(occs);
   if (byDay.size === 0) {
     container.createDiv({ cls: "ag2-empty", text: t("panel.searchNoResults") });
     return;
   }
-  const tomorrowK = key(addDays(startOfDay(today), 1));
+  const todayK = key(today), tomorrowK = key(addDays(startOfDay(today), 1));
   for (const [k, list] of [...byDay.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     const group = container.createDiv({ cls: "ag2-daygroup" });
-    const label = k === key(startOfDay(today)) ? t("panel.today") : k === tomorrowK ? t("panel.tomorrow") : dayShort(parseLocal(k));
     const header = group.createDiv({ cls: "ag2-dayheader" });
-    header.createDiv({ cls: "ag2-daylabel", text: label });
+    const label = header.createDiv({ cls: "ag2-daylabel", text: agendaDayLabel(k, todayK, tomorrowK) });
+    label.dataset.ag2AgendaDate = k;
     header.createDiv({ cls: "ag2-daycount", text: String(list.length) });
     for (const o of list) group.appendChild(eventRow(o, deps, false, highlight));
   }
@@ -141,7 +151,7 @@ export function renderDayView(container: HTMLElement, events: CalendarEvent[], d
   const side = layout.createDiv({ cls: "ag2-dayside" });
   extras.renderMiniCal(side);
   const from = startOfDay(deps.anchor);
-  const occs = expandOccurrences(events, from, addDays(from, 1));
+  const occs = expandOccurrences(events, from, addDays(from, 1), "timed-only", deps.matches);
   const grid = main.createDiv({ cls: "ag2-timegrid" });
   renderTimeGrid(grid, occs.filter((o) => !o.event.isAllDay), [deps.anchor], deps, (g) => {
     renderAllDaySection(g, occs.filter((o) => o.event.isAllDay), [deps.anchor], deps);
@@ -153,119 +163,13 @@ export function renderDayView(container: HTMLElement, events: CalendarEvent[], d
 export function renderWeekView(container: HTMLElement, events: CalendarEvent[], deps: ViewDeps): void {
   const from = startOfWeek(deps.anchor, deps.weekStartDay);
   const days = Array.from({ length: 7 }, (_, i) => addDays(from, i));
-  const occs = expandOccurrences(events, from, addDays(from, 7));
+  const occs = expandOccurrences(events, from, addDays(from, 7), "timed-only", deps.matches);
   // 所有定时日程按日裁剪后直接进网格(跨零点片段各画各的等高块,Apple/Ogenda 行为)
   const timed = occs.filter((o) => !o.event.isAllDay);
   const grid = container.createDiv({ cls: "ag2-timegrid" });
   renderTimeGrid(grid, timed, days, deps, (g) => {
     renderAllDaySection(g, occs.filter((o) => o.event.isAllDay), days, deps);
   });
-}
-
-/** Pick the higher-contrast foreground for the calendar's configured sRGB color. */
-function monthLabelInk(color: string): string {
-  const linear = (at: number): number => {
-    const v = parseInt(color.slice(at, at + 2), 16) / 255;
-    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-  };
-  const luminance = 0.2126 * linear(1) + 0.7152 * linear(3) + 0.0722 * linear(5);
-  return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? "#000" : "#fff";
-}
-
-/** ④ 月视图:六行七列网格,事件以小条呈现。 */
-export function renderMonthView(container: HTMLElement, events: CalendarEvent[], deps: ViewDeps): void {
-  const a = deps.anchor;
-  const first = new Date(a.getFullYear(), a.getMonth(), 1);
-  const gridStart = startOfWeek(first, deps.weekStartDay);
-  const labels = weekdayLabels(getDateLocale());
-  const head = container.createDiv({ cls: "ag2-monthhead" });
-  const dow0 = deps.weekStartDay === 0 ? 0 : 1;
-  for (let i = 0; i < 7; i++) head.createDiv({ cls: "ag2-monthdow", text: labels[(dow0 + i) % 7] });
-  const grid = container.createDiv({ cls: "ag2-monthgrid" });
-  const occs = expandOccurrences(events, gridStart, addDays(gridStart, 42));
-  const byDay = new Map<string, Occurrence[]>();
-  for (const o of occs) {
-    const k = key(parseLocal(o.start));
-    const list = byDay.get(k) ?? [];
-    list.push(o);
-    byDay.set(k, list);
-  }
-  const previousMonthEnd = addDays(first, -1).getTime();
-  const monthLabel = new Intl.DateTimeFormat(getDateLocale(), { month: "short" });
-  for (let i = 0; i < 42; i++) {
-    const day = addDays(gridStart, i);
-    const cell = grid.createDiv({ cls: "ag2-monthcell" });
-    if (day.getDay() === 0 || day.getDay() === 6) cell.addClass("is-weekend");
-    if (day.getMonth() !== a.getMonth()) cell.addClass("is-other");
-    if (day.getTime() === previousMonthEnd && i % 7 !== 6) cell.addClass("ag2-month-edge");
-    if (day.getDate() === 1 && i > 0 && i % 7 === 0) cell.addClass("ag2-month-week-edge");
-    if (key(day) === key(deps.today)) cell.addClass("is-today");
-    const stamp = cell.createDiv({ cls: "ag2-monthstamp" });
-    if (i === 0 || day.getDate() === 1) {
-      stamp.createSpan({ cls: "ag2-monthmark", text: monthLabel.format(day) });
-    }
-    const num = stamp.createDiv({ cls: "ag2-monthday", text: String(day.getDate()) });
-    if (key(day) === key(deps.anchor)) num.addClass("is-selected");
-    const list = byDay.get(key(day)) ?? [];
-    for (const [idx, o] of list.entries()) {
-      const pill = cell.createDiv({ cls: "ag2-monthpill" });
-      const color = categoryColor(o.event.category);
-      pill.style.setProperty("--pill-c", color);
-      pill.style.setProperty("--pill-ink", monthLabelInk(color));
-      pill.title = o.event.title;
-      // HTML5 拖拽:胶囊可拖,uid 随 dataTransfer 传递;格子侧 dragover/drop 接收
-      if (idx >= 3) pill.addClass("is-extra");
-      pill.draggable = true;
-      pill.addEventListener("dragstart", (e) => {
-        const dt = e.dataTransfer;
-        if (dt) {
-          // 重复事件同 id 多实例:键带上实例起始时刻,drop 侧精确反查
-          dt.setData(DND_TYPE, `${o.event.id}|${o.start}`);
-          dt.effectAllowed = "move";
-        }
-        pill.classList.add("is-dragging");
-      });
-      pill.addEventListener("dragend", () => pill.classList.remove("is-dragging"));
-      pill.textContent = o.event.title;
-      pill.addEventListener("click", (e) => {
-        e.stopPropagation(); // 不能冒泡到空白格的“新建”处理
-        deps.onOpen(o);
-      });
-    }
-    const extra = list.length - 3;
-    if (extra > 0) {
-      cell.addClass("ag2-month-overflow");
-      const more = cell.createDiv({ cls: "ag2-monthmore", text: `+${extra}` });
-      more.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const opening = !cell.classList.contains("ag2-month-open");
-        cell.classList.toggle("ag2-month-open", opening);
-        more.setText(opening ? t("month.collapse") : `+${extra}`);
-      });
-    }
-    if (deps.onMoveToDay) {
-      cell.addEventListener("dragover", (e) => {
-        if (e.dataTransfer?.types.includes(DND_TYPE)) {
-          e.preventDefault();
-          cell.classList.add("ag2-month-drop");
-        }
-      });
-      cell.addEventListener("dragleave", () => cell.classList.remove("ag2-month-drop"));
-      cell.addEventListener("drop", (e) => {
-        cell.classList.remove("ag2-month-drop");
-        const dragKey = e.dataTransfer?.getData(DND_TYPE);
-        const occ = dragKey
-          ? [...byDay.values()].flat().find((x) => `${x.event.id}|${x.start}` === dragKey) ??
-            [...byDay.values()].flat().find((x) => x.event.id === dragKey)
-          : undefined;
-        if (occ) {
-          e.preventDefault();
-          deps.onMoveToDay(occ, day);
-        }
-      });
-    }
-    cell.addEventListener("click", () => deps.onCreateAt(key(day)));
-  }
 }
 
 /** ⑤ 统计:总览 hero + 分类排行 + 时间形态 + 最忙日子。 */
@@ -276,14 +180,24 @@ export function renderStatsView(container: HTMLElement, events: CalendarEvent[],
   }
   const from = new Date(deps.anchor.getFullYear(), deps.anchor.getMonth(), 1);
   const to = addDays(new Date(deps.anchor.getFullYear(), deps.anchor.getMonth() + 1, 1), 0);
-  const occs = expandOccurrences(events, from, to);
+  const occs = expandOccurrences(events, from, to, true, deps.matches);
   const used = new Map<string, CalendarEvent>();
   for (const o of occs) used.set(o.event.id, o.event);
   const evs = [...used.values()];
   const total = evs.length;
   const allday = evs.filter((e) => e.isAllDay).length;
   const timed = total - allday;
-  const recurring = evs.filter((e) => e.repeats).length;
+  const recurringIds = new Set(evs.filter((e) => e.repeats).map((e) => e.id));
+  for (const master of events) {
+    const shown = used.get(master.id);
+    // The last visible occurrence may be an override with no RRULE of its own.
+    // Attribute only that actual override to its owner; do not count hidden UIDs
+    // or change which effective event supplies the category / all-day cards.
+    if (shown && !recurringIds.has(master.id) && master.recurrenceOverrides?.includes(shown) && hasUsableRecurrence(master)) {
+      recurringIds.add(master.id);
+    }
+  }
+  const recurring = recurringIds.size;
   const byCat = new Map<string, number>();
   for (const e of evs) {
     const c = e.category ?? "";
@@ -332,7 +246,7 @@ export function renderStatsView(container: HTMLElement, events: CalendarEvent[],
     row.createDiv({ cls: "ag2-bar-label", text: label });
     const track = row.createDiv({ cls: "ag2-bar-track" });
     const fill = track.createDiv({ cls: "ag2-bar-fill" });
-    fill.style.width = `${total ? Math.max(3, (n / total) * 100) : 3}%`;
+    fill.style.width = `${n > 0 && total > 0 ? Math.max(3, (n / total) * 100) : 0}%`;
     fill.style.background = color;
     row.createDiv({ cls: "ag2-bar-num", text: String(n) });
   };

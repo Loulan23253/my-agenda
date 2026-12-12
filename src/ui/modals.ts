@@ -1,9 +1,9 @@
-import { App, Modal } from "obsidian";
+import { App, Modal, Notice } from "obsidian";
 import { t, getLang } from "../l10n/strings";
 import type { CalendarEvent } from "../model/event";
 import type { DiscoveredCalendar } from "../sync/dav";
 import { categoryColor } from "./palette";
-import { toLocalIso } from "../kernel/dates";
+import { shiftIsoDays, toLocalIso } from "../kernel/dates";
 
 /** 冲突裁决弹窗。 */
 export function askConflict(
@@ -52,6 +52,36 @@ function addMinutesHHMM(hhmm: string, minutes: number): string {
   return `${String(hh).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
 }
 
+/** The day/week grid returns normalized HH:MM clocks: its bottom edge (24:00) is 00:00.
+ * Keep the calendar date as well as the clock, including a whole-day timed selection. */
+function newEditorInterval(day: string, start = "09:00", end = addMinutesHHMM(start, 60)) {
+  const endDay = end <= start ? shiftIsoDays(day, 1) : day;
+  return { startsAt: `${day}T${start}:00`, endsAt: `${endDay}T${end}:00` };
+}
+
+/** Match the precision the controls can show to the durable wall clock. */
+function unchangedClock(value: string, original?: string): string | undefined {
+  return original && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(original) && value === original.slice(0, 16)
+    ? original : undefined;
+}
+
+/** Convert a positive wall-clock interval to its exclusive civil end. Do not
+ * invent an endpoint for an open-ended or already-invalid timed draft. */
+function allDayEnd(start: string, end: string, existing: CalendarEvent | null): string {
+  const [day] = end.split("T");
+  if (!start || !end) return day;
+  const precise = (value: string, original?: string): string =>
+    unchangedClock(value, existing?.isAllDay ? undefined : original)
+      ?? (value.split("T")[1]?.length === 5 ? value + ":00" : value);
+  const s = precise(start, existing?.startsAt), e = precise(end, existing?.endsAt);
+  if (e <= s || /^00:00(?::00(?:\.0+)?)?$/.test(e.split("T")[1])) return day;
+  // UTC here represents civil dates, not event instants; day length and DST do not apply.
+  const d = new Date(day + "T00:00:00Z");
+  if (!Number.isFinite(d.getTime())) return day;
+  d.setUTCDate(d.getUTCDate() + 1);
+  return [String(d.getUTCFullYear()).padStart(4, "0"), String(d.getUTCMonth() + 1).padStart(2, "0"), String(d.getUTCDate()).padStart(2, "0")].join("-");
+}
+
 export function presetCategories(): string[] {
   return getLang() === "zh"
     ? ["工作", "个人", "上学", "旅行", "健康", "其他"]
@@ -65,11 +95,23 @@ export interface EditorDefaults {
   categories?: string[];
 }
 
-const REPEAT_PRESETS: { key: string; labelKey: "repeat.none" | "repeat.daily" | "repeat.weekly" | "repeat.biweekly" | "repeat.monthly" | "repeat.yearly"; rule: (start: Date) => string }[] = [
+// Read the civil date the user entered. Date-only inputs must not be interpreted as
+// UTC midnight and then converted to a device-local day (e.g. Monday -> Sunday).
+function civilWeekday(start: string): string | undefined {
+  const m = /^(\d{4,})-(\d{2})-(\d{2})(?:T|$)/.exec(start);
+  if (!m) return undefined;
+  const [y, month, day] = m.slice(1).map(Number);
+  const d = new Date(0);
+  d.setUTCFullYear(y, month - 1, day);
+  if (d.getUTCFullYear() !== y || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return undefined;
+  return ["SU", "MO", "TU", "WE", "TH", "FR", "SA"][d.getUTCDay()];
+}
+
+const REPEAT_PRESETS: { key: string; labelKey: "repeat.none" | "repeat.daily" | "repeat.weekly" | "repeat.biweekly" | "repeat.monthly" | "repeat.yearly"; rule: (weekday?: string) => string }[] = [
   { key: "none", labelKey: "repeat.none", rule: () => "" },
   { key: "daily", labelKey: "repeat.daily", rule: () => "FREQ=DAILY" },
-  { key: "weekly", labelKey: "repeat.weekly", rule: (d) => `FREQ=WEEKLY;BYDAY=${["SU","MO","TU","WE","TH","FR","SA"][d.getDay()]}` },
-  { key: "biweekly", labelKey: "repeat.biweekly", rule: (d) => `FREQ=WEEKLY;INTERVAL=2;BYDAY=${["SU","MO","TU","WE","TH","FR","SA"][d.getDay()]}` },
+  { key: "weekly", labelKey: "repeat.weekly", rule: (day) => day ? `FREQ=WEEKLY;BYDAY=${day}` : "" },
+  { key: "biweekly", labelKey: "repeat.biweekly", rule: (day) => day ? `FREQ=WEEKLY;INTERVAL=2;BYDAY=${day}` : "" },
   { key: "monthly", labelKey: "repeat.monthly", rule: () => `FREQ=MONTHLY` },
   { key: "yearly", labelKey: "repeat.yearly", rule: () => `FREQ=YEARLY` },
 ];
@@ -89,8 +131,7 @@ export function openSyncHistory(
   for (const h of history) {
     const row = list.createDiv({ cls: "ag2-sync-hist-row" });
     const d = new Date(h.at);
-    const p2 = (x: number): string => String(x).padStart(2, "0");
-    const time = `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+    const time = toLocalIso(d).slice(5, 16).replace("T", " ");
     row.createDiv({ cls: "ag2-sync-hist-status" + (h.ok ? " ok" : " bad"), text: h.ok ? "✓" : "✗" });
     const main = row.createDiv({ cls: "ag2-sync-hist-main" });
     main.createDiv({ cls: "ag2-sync-hist-time", text: time });
@@ -161,8 +202,7 @@ export function openEventEditor(
   const ev: CalendarEvent = existing ?? {
     id: crypto.randomUUID() + "@myagenda",
     title: "",
-    startsAt: `${defaultDate}T${defaultStartHHMM ?? "09:00"}:00`,
-    endsAt: `${defaultDate}T${defaultEndHHMM ?? addMinutesHHMM(defaultStartHHMM ?? "09:00", 60)}:00`,
+    ...newEditorInterval(defaultDate, defaultStartHHMM, defaultEndHHMM),
     isAllDay: false,
     category: defaults.defaultCategory || undefined,
     reminderMinutes:
@@ -194,6 +234,7 @@ export function openEventEditor(
   const startCtrl = addRow(rowsTime, t("editor.field.start"));
   const startInput = startCtrl.createEl("input", { type: ev.isAllDay ? "date" : "datetime-local", cls: "ag2-f-dt" });
   startInput.setAttr("aria-label", t("editor.field.start"));
+  startInput.required = true;
   startInput.value = ev.isAllDay ? ev.startsAt.slice(0, 10) : ev.startsAt.slice(0, 16);
 
   const endCtrl = addRow(rowsTime, t("editor.field.end"));
@@ -203,42 +244,69 @@ export function openEventEditor(
 
   let startClock = startInput.value.slice(11) || defaultStartHHMM || "09:00";
   let endClock = endInput.value.slice(11) || defaultEndHHMM || addMinutesHHMM(startClock, 60);
+  // DATE ends are exclusive. Remember the projection so a temporary toggle
+  // restores the timed end rather than moving it one day later each time.
+  let lastSwitch: { fromEnd: string; toStart: string; toEnd: string } | undefined;
+  // Only an untouched end proposed by this editor follows later all-day start edits.
+  let suggestedDayEnd: string | undefined;
+  for (const eventName of ["input", "change"]) endInput.addEventListener(eventName, () => { suggestedDayEnd = undefined; });
   const syncTypes = () => {
+    suggestedDayEnd = undefined;
     const start = startInput.value;
     const end = endInput.value;
+    let nextStart: string, nextEnd: string;
     if (allday.checked) {
-      startClock = start.slice(11) || startClock;
-      endClock = end.slice(11) || endClock;
+      startClock = start.split("T")[1] || startClock;
+      endClock = end.split("T")[1] || endClock;
+      nextStart = start.split("T")[0];
+      // Do not reinterpret an untouched pre-existing all-day range on a round trip.
+      nextEnd = lastSwitch && start === lastSwitch.toStart && end === lastSwitch.toEnd
+        ? lastSwitch.fromEnd : allDayEnd(start, end, existing);
+    } else {
+      nextStart = start ? start + "T" + startClock : "";
+      // Keep explicitly edited all-day end dates; unmodified projections go back to
+      // the exact timed date shown before switching, even if only the start changed.
+      nextEnd = lastSwitch && end === lastSwitch.toEnd
+        ? lastSwitch.fromEnd : end ? end + "T" + endClock : "";
     }
     const type = allday.checked ? "date" : "datetime-local";
     startInput.type = type;
     endInput.type = type;
-    startInput.value = allday.checked || !start ? start.slice(0, 10) : start + "T" + startClock;
-    endInput.value = allday.checked || !end ? end.slice(0, 10) : end + "T" + endClock;
+    startInput.value = nextStart;
+    endInput.value = nextEnd;
+    lastSwitch = { fromEnd: end, toStart: startInput.value, toEnd: endInput.value };
   };
   allday.addEventListener("change", syncTypes);
-  // Apple 行为:改动开始时间后,结束时间空着或早于开始时自动顺延一小时
+  // A missing end defaults to one civil day for DATE and one local hour for a timed event.
   startInput.addEventListener("change", () => {
+    if (allday.checked) {
+      if (endInput.value && endInput.value !== suggestedDayEnd) return;
+      // HTML DATE's valueAsDate is UTC midnight. Work entirely in UTC fields;
+      // local hours would yield an empty or reversed interval west of UTC.
+      const date = startInput.valueAsDate;
+      if (date) date.setUTCDate(date.getUTCDate() + 1);
+      endInput.valueAsDate = date && Number.isFinite(date.getTime()) ? date : null;
+      suggestedDayEnd = endInput.value || undefined;
+      return;
+    }
     if (endInput.value) return;
     const base = new Date(startInput.value);
     if (Number.isNaN(base.getTime())) return;
     base.setHours(base.getHours() + 1);
     const p2 = (n: number) => String(n).padStart(2, "0");
-    endInput.value = allday.checked
-      ? `${base.getFullYear()}-${p2(base.getMonth() + 1)}-${p2(base.getDate())}`
-      : `${base.getFullYear()}-${p2(base.getMonth() + 1)}-${p2(base.getDate())}T${p2(base.getHours())}:${p2(base.getMinutes())}`;
+    endInput.value = `${base.getFullYear()}-${p2(base.getMonth() + 1)}-${p2(base.getDate())}T${p2(base.getHours())}:${p2(base.getMinutes())}`;
   });
 
   const details = content.createDiv({ cls: "ag2-card ag2-card-rows ag2-editor-details" });
   const repeatCtrl = addRow(details, t("editor.field.repeat"));
   const repeatSel = repeatCtrl.createEl("select", { cls: "ag2-f-sel" });
   repeatSel.setAttr("aria-label", t("editor.field.repeat"));
-  const startDate = new Date(ev.startsAt);
+  const initialWeekday = civilWeekday(ev.startsAt);
   for (const p of REPEAT_PRESETS) repeatSel.createEl("option", { value: p.key, text: t(p.labelKey) });
   repeatSel.createEl("option", { value: "custom", text: t("editor.repeat.custom") });
   const presetOf = (rule?: string): string => {
     if (!rule) return "none";
-    const hit = REPEAT_PRESETS.find((x) => x.rule(startDate).toUpperCase() === rule.toUpperCase());
+    const hit = REPEAT_PRESETS.find((x) => x.rule(initialWeekday).toUpperCase() === rule.toUpperCase());
     return hit ? hit.key : "custom";
   };
   repeatSel.value = presetOf(ev.repeats?.rule);
@@ -246,13 +314,60 @@ export function openEventEditor(
   repeatInput.setAttr("aria-label", t("editor.repeat.custom"));
   repeatInput.value = ev.repeats?.rule ?? "";
   repeatInput.style.display = repeatSel.value === "custom" ? "" : "none";
+  // Only a weekly preset deliberately picked in this edit follows the draft start.
+  // Never infer ownership from RRULE text: an existing or custom BYDAY may look
+  // identical to our default but carry a deliberate weekday choice.
+  let linkedPreset: typeof REPEAT_PRESETS[number] | undefined;
+  let repeatError: HTMLElement | undefined;
+  function updateLinkedRule(): void {
+    if (linkedPreset) repeatInput.value = linkedPreset.rule(civilWeekday(startInput.value));
+    if (repeatError && (!linkedPreset || repeatInput.value)) repeatError.hidden = true;
+  }
+  for (const eventName of ["input", "change"]) startInput.addEventListener(eventName, updateLinkedRule);
+  allday.addEventListener("change", updateLinkedRule);
   repeatSel.addEventListener("change", () => {
-    repeatInput.style.display = repeatSel.value === "custom" ? "" : "none";
-    if (repeatSel.value !== "custom") {
-      const p = REPEAT_PRESETS.find((x) => x.key === repeatSel.value);
-      repeatInput.value = p ? p.rule(startDate) : "";
-    }
+    updateLinkedRule(); // Materialize the current default before switching to Custom.
+    const key = repeatSel.value;
+    const preset = REPEAT_PRESETS.find(p => p.key === key);
+    linkedPreset = key === "weekly" || key === "biweekly" ? preset : undefined;
+    if (preset) repeatInput.value = preset.rule(civilWeekday(startInput.value));
+    repeatInput.style.display = key === "custom" ? "" : "none";
+    if (repeatError) repeatError.hidden = true;
   });
+
+  // An existing master with persisted exceptions cannot safely become a
+  // standalone event: the reader would then display only its exceptions.
+  // Do not rewrite exception-only imports, EXDATEs, or other recurrence edits.
+  const protectedSeries = !!existing?.repeats?.rule.trim() && !existing.recurrenceId
+    && !!existing.recurrenceOverrides?.length;
+  let removeRepeatError: HTMLElement | undefined;
+  const clearRemoveRepeatError = (): void => {
+    if (!removeRepeatError || removeRepeatError.hidden) return;
+    removeRepeatError.hidden = true;
+    for (const field of [repeatSel, repeatInput]) {
+      if (field.getAttribute("aria-describedby") === removeRepeatError.id) {
+        field.removeAttribute("aria-invalid");
+        field.removeAttribute("aria-describedby");
+      }
+    }
+  };
+  repeatSel.addEventListener("change", clearRemoveRepeatError);
+  repeatInput.addEventListener("input", clearRemoveRepeatError);
+  const repeatRemovalAllowed = (): boolean => {
+    if (!protectedSeries || repeatInput.value.trim()) return true;
+    const field = repeatSel.value === "custom" ? repeatInput : repeatSel;
+    if (!removeRepeatError) {
+      removeRepeatError = repeatCtrl.createDiv({ cls: "ag2-config-message" });
+      removeRepeatError.id = "ag2-editor-repeat-" + crypto.randomUUID();
+      removeRepeatError.setAttr("role", "alert");
+      removeRepeatError.setText(t("editor.repeat.keepExceptions"));
+    }
+    removeRepeatError.hidden = false;
+    field.setAttr("aria-invalid", "true");
+    field.setAttr("aria-describedby", removeRepeatError.id);
+    field.focus();
+    return false;
+  };
 
   const statusCtrl = addRow(details, t("editor.field.status"));
   const statusSel = statusCtrl.createEl("select", { cls: "ag2-f-sel" });
@@ -273,7 +388,40 @@ export function openEventEditor(
   const hint = remindCtrl.createDiv({ cls: "ag2-editor-hint", text: t("editor.reminderHint") });
   hint.id = "ag2-reminder-" + crypto.randomUUID();
   remindInput.setAttr("aria-describedby", hint.id);
-  remindInput.value = (ev.reminderMinutes ?? []).join(", ");
+  const initialReminders = (ev.reminderMinutes ?? []).join(", ");
+  remindInput.value = initialReminders;
+  let reminderError: HTMLElement | undefined;
+  remindInput.addEventListener("input", () => {
+    if (!reminderError || reminderError.hidden) return;
+    reminderError.hidden = true;
+    remindInput.removeAttribute("aria-invalid");
+    remindInput.setAttr("aria-describedby", hint.id);
+  });
+  // Accept commas from either keyboard. Preserve the existing empty-slot behavior.
+  // Never partially commit a nonempty malformed token or rewrite untouched historical values.
+  const readReminders = (): number[] | undefined | null => {
+    if (existing && remindInput.value === initialReminders) return ev.reminderMinutes;
+    const minutes: number[] = [];
+    for (const part of remindInput.value.split(/[,，]/)) {
+      const token = part.trim();
+      if (!token) continue;
+      const n = Number(token);
+      if (!/^[+-]?[0-9]+$/.test(token) || !Number.isSafeInteger(n)) {
+        if (!reminderError) {
+          reminderError = remindCtrl.createDiv({ cls: "ag2-config-message", text: t("editor.invalidReminder") });
+          reminderError.id = hint.id + "-error";
+          reminderError.setAttr("role", "alert");
+        }
+        reminderError.hidden = false;
+        remindInput.setAttr("aria-invalid", "true");
+        remindInput.setAttr("aria-describedby", hint.id + " " + reminderError.id);
+        remindInput.focus();
+        return null;
+      }
+      minutes.push(n);
+    }
+    return minutes.length ? minutes : undefined;
+  };
 
   // 卡片二:分类(预设胶囊单选)
   const catRow = addRow(details, t("editor.field.category"));
@@ -312,51 +460,181 @@ export function openEventEditor(
   notesInput.addEventListener("input", () => {
     notesInput.toggleClass("is-empty", !(notesInput.textContent || "").trim());
   });
-  const readBack = (): CalendarEvent => {
+  // The controls only display minutes. Keep an existing event’s full wall clock
+  // when its displayed value is unchanged: recurrence exceptions match exact seconds.
+  const readTimedClock = (value: string, original?: string): string =>
+    unchangedClock(value, existing && !existing.isAllDay ? original : undefined) ?? toLocalIso(new Date(value));
+  const initialForm = [startInput.value, endInput.value, allday.checked] as const;
+  const originalRangeUntouched = (): boolean => !!existing && startInput.value === initialForm[0]
+    && endInput.value === initialForm[1] && allday.checked === initialForm[2];
+  const readRange = (): Pick<CalendarEvent, "startsAt" | "endsAt" | "isAllDay"> => {
+    // A legacy timestamp may not fit these HTML controls. If its whole range
+    // was left alone, do not replace it with an empty/fallback date on a title edit.
+    if (!startInput.value && existing?.startsAt && originalRangeUntouched())
+      return {startsAt: existing.startsAt, endsAt: existing.endsAt, isAllDay: existing.isAllDay};
     const s = allday.checked
       ? startInput.value
       : startInput.value
-        ? toLocalIso(new Date(startInput.value))
+        ? readTimedClock(startInput.value, ev.startsAt)
         : ev.startsAt;
-    const e2 = allday.checked ? endInput.value : endInput.value ? toLocalIso(new Date(endInput.value)) : "";
+    const e2 = allday.checked ? endInput.value : endInput.value ? readTimedClock(endInput.value, ev.endsAt) : "";
+    return { startsAt: s, endsAt: e2 || undefined, isAllDay: allday.checked };
+  };
+  const readBack = (range: ReturnType<typeof readRange>, reminderMinutes: number[] | undefined): CalendarEvent => {
     return {
       ...ev,
+      ...range,
       title: titleInput.value.trim() || "—",
-      startsAt: s,
-      endsAt: e2 || undefined,
-      isAllDay: allday.checked,
       category: catValue || undefined,
       place: placeInput.value.trim() || undefined,
       notes: (notesInput.innerText || "").trim() || undefined,
-      reminderMinutes: remindInput.value
-        ? remindInput.value.split(",").map((x) => Number.parseInt(x.trim(), 10)).filter((n) => Number.isFinite(n))
-        : undefined,
-      repeats: repeatInput.value.trim() ? { rule: repeatInput.value.trim().toUpperCase() } : undefined,
+      reminderMinutes,
+      repeats: ev.repeats && repeatInput.value === ev.repeats.rule
+        ? ev.repeats : repeatInput.value.trim() ? { rule: repeatInput.value.trim().toUpperCase() } : undefined,
       status: statusSel.value || undefined,
     };
   };
 
+  // datetime-local accepts wall times that do not exist on this device. JS Date would
+  // silently advance a skipped hour and can even reverse an otherwise ordered selection.
+  const gridDraft = !existing && defaultStartHHMM !== undefined;
+  const rangeError = content.createDiv({ cls: "ag2-config-message" });
+  rangeError.id = "ag2-editor-range-" + crypto.randomUUID();
+  rangeError.hidden = true;
+  rangeError.setAttr("role", "alert");
+  const clearRangeError = () => {
+    rangeError.hidden = true;
+    rangeError.textContent = "";
+    for (const field of [startInput, endInput]) {
+      field.removeAttribute("aria-invalid");
+      field.removeAttribute("aria-describedby");
+    }
+  };
+  for (const eventName of ["input", "change"]) {
+    startInput.addEventListener(eventName, clearRangeError);
+    endInput.addEventListener(eventName, clearRangeError);
+  }
+  allday.addEventListener("change", clearRangeError);
+  const markRangeError = (field: HTMLInputElement, message: string): false => {
+    rangeError.textContent = message;
+    rangeError.hidden = false;
+    field.setAttr("aria-invalid", "true");
+    field.setAttr("aria-describedby", rangeError.id);
+    field.focus();
+    return false;
+  };
+  const localClocksValid = (): boolean => {
+    if (allday.checked) return true;
+    for (const [field, label] of [[startInput, "editor.field.start"], [endInput, "editor.field.end"]] as const) {
+      const value = field.value;
+      if (!value && field === endInput) continue; // The model permits events without an end.
+      // An existing event may legitimately carry a clock from another zone.
+      // Only validate endpoints this edit supplies; never reinterpret their origin.
+      if (existing && !existing.isAllDay && value === initialForm[field === startInput ? 0 : 1]) continue;
+      const parsed = new Date(value);
+      const civil = new Date(0);
+      civil.setUTCFullYear(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+      civil.setUTCHours(parsed.getHours(), parsed.getMinutes(), parsed.getSeconds(), parsed.getMilliseconds());
+      // HTML represents datetime-local's civil fields in valueAsNumber without DST.
+      // Normalization across a skipped hour (or skipped date) changes this number.
+      if (Number.isFinite(civil.getTime()) && civil.getTime() === field.valueAsNumber) continue;
+      return markRangeError(field, t("editor.invalidGridClock", { field: t(label) }));
+    }
+    return true;
+  };
+  const inputClocksValid = (): boolean => {
+    clearRangeError();
+    if ((!startInput.value || Number.isNaN(startInput.valueAsNumber))
+      && !(existing?.startsAt && originalRangeUntouched()))
+      return markRangeError(startInput, t("editor.startRequired"));
+    // Keep the established grid validation priority. In the ordinary editor keep
+    // dot.13's more specific reversed-range/hidden-seconds guidance first.
+    return !gridDraft || localClocksValid();
+  };
+  // Validation belongs at the edit boundary, not in storage: older/imported
+  // records must not be silently migrated or become uneditable for title-only edits.
+  const rangeOrderValid = ({startsAt, endsAt}: ReturnType<typeof readRange>): boolean => {
+    if (!endsAt || !startsAt || originalRangeUntouched()) return true;
+    // DATE and datetime-local valueAsNumber compare *civil* values, unaffected
+    // by DST. Check the actual persisted clocks too: unchanged controls retain
+    // hidden seconds, and constructing a Date for a DST gap can advance it.
+    const civilParts = (v: string): [number, string] => {
+      const i = v.indexOf("-");
+      return [Number(v.slice(0, i)), v.slice(i + 1)];
+    };
+    const [sy, s] = civilParts(startsAt), [ey, e] = civilParts(endsAt);
+    if (!(endInput.valueAsNumber < startInput.valueAsNumber || ey < sy || (ey === sy && e < s))) return true;
+    const sameShownMinute = !allday.checked && endInput.value === startInput.value;
+    return markRangeError(endInput, t(sameShownMinute ? "editor.reversedRangeSeconds" : "editor.reversedRange"));
+  };
+  // One submission per open editor. A rejected callback can follow a successful
+  // note write; never promise rollback or mint a different UID on manual retry.
+  let saving = false, closed = false;
+  modal.onClose = () => { closed = true; };
+  const feedback = content.createDiv({ cls: "ag2-config-message ag2-editor-save-feedback" });
+  feedback.hidden = true;
+  feedback.setAttr("role", "alert");
   const footer = content.createDiv({ cls: "ag2-editor-footer" });
-  footer.createEl("button", { cls: "ag2-btn ag2-btn-ghost", text: t("editor.cancel") }).addEventListener("click", () => modal.close());
+  footer.createEl("button", { cls: "ag2-btn ag2-btn-ghost", text: t("editor.cancel") }).addEventListener("click", () => { if (!saving && !closed) modal.close(); });
   if (existing && onDelete) {
     footer
       .createEl("button", { cls: "ag2-btn ag2-btn-ghost ag2-danger", text: t("editor.delete") })
       .addEventListener("click", () => {
         void (async () => {
+          if (saving || closed) return;
           // 删除会同步到服务器,必须显式确认(原 Notice 提示形同虚设)
           const ok = await askChoice(app, t("editor.confirmDelete"), [
             { value: "yes", label: t("editor.delete") },
           ]);
-          if (ok !== "yes") return;
+          if (ok !== "yes" || saving || closed) return;
           await onDelete(existing);
           modal.close();
         })();
       });
   }
-  footer.createEl("button", { cls: "ag2-btn ag2-btn-primary", text: t("editor.save") }).addEventListener("click", () => {
+  const saveBtn = footer.createEl("button", { cls: "ag2-btn ag2-btn-primary", text: t("editor.save") });
+  saveBtn.addEventListener("click", () => {
     void (async () => {
-      await onSave(readBack());
-      modal.close();
+      if (saving || closed || !inputClocksValid()) return;
+      updateLinkedRule(); // Save uses the visible date, even with a pending change event.
+      if (linkedPreset && !repeatInput.value) {
+        repeatError ??= repeatCtrl.createDiv({ cls: "ag2-config-message" });
+        repeatError.setAttr("role", "alert");
+        repeatError.setText(t("editor.repeat.startRequired"));
+        repeatError.hidden = false;
+        startInput.focus();
+        return;
+      }
+      const range = readRange();
+      if (!rangeOrderValid(range) || (!gridDraft && !localClocksValid())) return;
+      if (!repeatRemovalAllowed()) return;
+      const reminderMinutes = readReminders();
+      if (reminderMinutes === null) return;
+      saving = true; // Synchronous guard: also rejects already-queued or synthetic clicks.
+      const controls = Array.from(content.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>(
+        "input:enabled, select:enabled, button:enabled",
+      ));
+      for (const control of controls) control.disabled = true;
+      notesInput.setAttr("contenteditable", "false");
+      content.setAttr("aria-busy", "true");
+      feedback.hidden = true;
+      saveBtn.setText(t("editor.saving"));
+      try {
+        await onSave(readBack(range, reminderMinutes));
+      } catch {
+        const msg = t("editor.saveUnconfirmed");
+        if (closed) { new Notice(msg); return; }
+        saving = false;
+        for (const control of controls) control.disabled = false;
+        notesInput.setAttr("contenteditable", "plaintext-only");
+        content.removeAttribute("aria-busy");
+        saveBtn.setText(t("editor.save"));
+        feedback.hidden = false;
+        feedback.setText(msg);
+        saveBtn.focus();
+        return;
+      }
+      if (!closed) { closed = true; modal.close(); }
     })();
   });
   modal.open();

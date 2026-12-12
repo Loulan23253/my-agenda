@@ -81,6 +81,19 @@ npm run build
 
 `npm test` 使用内存文件系统和模拟服务器，不读取本机账号，不修改真实笔记或远端日历。构建产物为根目录的 `main.js`。
 
+### 跨版本对照与测速
+
+在当前源码根目录完成构建，再指定还原后的 dot.46 源码目录。执行最后一条命令还需 dot.46 安装包中的主程序。
+
+```sh
+node dev/compare-versions.mjs ../dot46
+TZ=Asia/Shanghai node dev/benchmark.mjs ../dot46
+TZ=Asia/Shanghai node dev/benchmark-store.mjs ../dot46
+TZ=Asia/Shanghai node dev/benchmark-panel.mjs ../dot46/main.js
+```
+
+默认仅使用合成日程。三份测速脚本均先核对结果，再按交替顺序运行 9 轮，输出中位数。面板测速通过 jsdom 调用两版注册的月视图，不含真实设备绘制、磁盘和网络耗时。仅对本地可信源码及安装包运行。
+
 ## 发布
 
 确认版本号后，同步更新 `manifest.json`、`package.json`、`package-lock.json` 和 `versions.json`，运行测试与构建，再推送版本标签。GitHub Actions 会生成带有插件安装文件的草稿 Release；检查后发布。

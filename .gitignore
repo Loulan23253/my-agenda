@@ -15,6 +15,12 @@ dev/*
 !dev/selftest*.mts
 !dev/verify-audit.mts
 !dev/run-tests.mjs
+!dev/benchmark.mjs
+!dev/benchmark-panel.mjs
+!dev/benchmark-store.mjs
+!dev/panel-fixture.mjs
+!dev/compile-core.mjs
+!dev/compare-versions.mjs
 !dev/obsidian-cjs-stub.cjs
 
 # Prepared release artifacts

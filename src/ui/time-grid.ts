@@ -7,6 +7,7 @@
  * - 点击空白:按 30 分钟对齐新建
  * - 拖拽:块可纵向移动/底缘调长;周视图移动可跨列换天(幽灵跟随指针,30 分钟对齐提交)
  */
+import { Notice } from "obsidian";
 import { t, getDateLocale } from "../l10n/strings";
 import { dateKey, startOfDay, weekdayLabels, type WeekStartDay } from "../kernel/dates";
 import { parseLocal, type Occurrence } from "../core/occurrences";
@@ -32,6 +33,20 @@ let savedGridScroll: { key: string; top: number } | null = null;
 function minToHHMM(min: number): string {
   const m = Math.max(0, Math.floor(min));
   return `${pad(Math.floor(m / 60) % 24)}:${pad(m % 60)}`;
+}
+
+/** The fixed 24-hour grid names wall times, not elapsed minutes since midnight.
+ * Use a neutral calendar only for civil rollover; the stored result has no UTC offset.
+ * Reject a skipped day/hour rather than letting the runtime normalize it silently. */
+function gridWallIso(day: Date, minute: number, second = 0): string | null {
+  const civil = new Date(0);
+  civil.setUTCFullYear(day.getFullYear(), day.getMonth(), day.getDate());
+  civil.setUTCHours(0, minute, second, 0);
+  const iso = civil.toISOString().slice(0, -5); // discard fractional seconds and Z
+  const local = new Date(iso);
+  return local.getFullYear() === civil.getUTCFullYear() && local.getMonth() === civil.getUTCMonth()
+    && local.getDate() === civil.getUTCDate() && local.getHours() === civil.getUTCHours()
+    && local.getMinutes() === civil.getUTCMinutes() && local.getSeconds() === civil.getUTCSeconds() ? iso : null;
 }
 
 /** 把分钟数四舍五入对齐到 step。 */
@@ -103,59 +118,37 @@ export function renderAllDaySection(
   days: Date[],
   deps: TimeGridDeps,
 ): void {
-  // 列索引:0..N-1(与时间网格的日列一一对应)
-  const colIndex = new Map<string, number>();
-  days.forEach((d, i) => colIndex.set(dateKey(d), i));
-  const lastKey = dateKey(days[days.length - 1]);
-
-  // 同一事件的多日实例合并为一条跨列色条(colStart 含 / colEndExcl 不含)
+  // 每一条完整的全天实例独立占一条色条。同一 UID 甚至同一日期都不能当作实例键：
+  // 相邻、重叠或改期的重复实例也必须保留各自的标题和点击目标。只裁剪绘制列，不裁剪传给编辑器的日期。
+  const dayKeys = days.map(dateKey);
   interface SpanBar {
     occ: Occurrence;
     colStart: number;
     colEndExcl: number;
     row: number;
   }
-  const spanMap = new Map<string, SpanBar>();
-  for (const o of allday) {
-    const startCol = colIndex.get(dateKey(parseLocal(o.start)));
-    if (startCol === undefined) continue;
-    let endExcl = colIndex.get(dateKey(parseLocal(o.end ?? o.start)));
-    if (endExcl === undefined) endExcl = o.start >= lastKey ? days.length : startCol + 1;
-    const prev = spanMap.get(o.event.id);
-    if (prev && startCol <= prev.colEndExcl) {
-      // 仅首尾相接的片段并入同一色条(多日全天事件的逐日片段);
-      // 不连续的重复实例(如一三五)各自成条,避免被画成贯通全周
-      prev.colStart = Math.min(prev.colStart, startCol);
-      prev.colEndExcl = Math.max(prev.colEndExcl, endExcl);
-    } else {
-      spanMap.set(o.event.id, { occ: o, colStart: startCol, colEndExcl: Math.max(endExcl, startCol + 1), row: 0 });
+  const bars: SpanBar[] = [];
+  for (const occ of allday) {
+    const start = occ.start.slice(0, 10), end = occ.end?.slice(0, 10);
+    if (end && end < start) continue; // Invalid backwards interval, not a one-day event.
+    let colStart = -1, colEndExcl = 0;
+    for (let i = 0; i < dayKeys.length; i++) {
+      const day = dayKeys[i];
+      if (day < start || (end && end > start ? day >= end : day !== start)) continue;
+      if (colStart === -1) colStart = i;
+      colEndExcl = i + 1;
     }
+    if (colStart !== -1) bars.push({ occ, colStart, colEndExcl, row: 0 });
   }
-
-  // 分行:同一行的色条不重叠(先按起点排序,逐行放置)
-  const bars = [...spanMap.values()].sort(
-    (a, b) => a.colStart - b.colStart || a.colEndExcl - b.colEndExcl,
-  );
-  const rowCols: Map<number, string>[] = [];
+  // 按起点顺序放入第一个可用行。相邻色条可以共用一行，重叠实例不能叠在同一格上。
+  bars.sort((a, b) => a.colStart - b.colStart || a.colEndExcl - b.colEndExcl);
+  const rowEnds: number[] = [];
   for (const bar of bars) {
-    let row = 0;
-    for (;;) {
-      let free = true;
-      for (let c = bar.colStart; c < bar.colEndExcl; c++) {
-        if (rowCols[row]?.get(c)) {
-          free = false;
-          break;
-        }
-      }
-      if (free) break;
-      row++;
-      if (row > 30) break;
-    }
-    rowCols[row] ??= new Map();
-    for (let c = bar.colStart; c < bar.colEndExcl; c++) rowCols[row].set(c, bar.occ.event.id);
-    bar.row = row;
+    const free = rowEnds.findIndex(end => end <= bar.colStart);
+    bar.row = free < 0 ? rowEnds.length : free;
+    rowEnds[bar.row] = bar.colEndExcl;
   }
-  const rowCount = Math.max(1, rowCols.length);
+  const rowCount = Math.max(1, rowEnds.length);
 
   // CSS Grid:第 1 列是"全天"标签槽(纵跨所有行),其后与日列对齐
   const grid = container.createDiv({ cls: "ag2-alldaygrid" });
@@ -205,7 +198,9 @@ export function renderTimeGrid(
   for (const d of days) {
     const c = colHeader.createDiv({ cls: "ag2-grid-colhead" });
     c.addClass(`is-wd-${d.getDay()}`);
-    if (dateKey(d) === todayK) c.addClass("is-today");
+    const key = dateKey(d);
+    if (days.length > 1) c.dataset.ag2WeekDate = key;
+    if (key === todayK) c.addClass("is-today");
     c.textContent = getColhead(d);
   }
 
@@ -252,29 +247,27 @@ export function renderTimeGrid(
       const y0 = e.clientY;
       const startMin0 = snapMin(y0);
       let preview: HTMLElement | null = null;
-      let draggingCreate = false;
       try { col.setPointerCapture(e.pointerId); } catch { /* 降级 */ }
       const onMove = (ev2: PointerEvent) => {
         if (Math.abs(ev2.clientY - y0) < 12 && !preview) return;
         if (!preview) {
-          draggingCreate = true;
           preview = col.createDiv({ cls: "ag2-create-drag" });
-          }
+        }
         const a = Math.min(startMin0, snapMin(ev2.clientY));
         const b = Math.max(startMin0, snapMin(ev2.clientY));
         preview.style.top = `${((a - win.from * 60) / span) * 100}%`;
         preview.style.height = `${((b - a) / span) * 100}%`;
         preview.textContent = `${minToHHMM(a)}–${minToHHMM(b)}`;
       };
-      const onUp = (ev2: PointerEvent) => {
+      const onEnd = (ev2: PointerEvent) => {
         col.removeEventListener("pointermove", onMove);
-        col.removeEventListener("pointerup", onUp);
-        col.removeEventListener("pointercancel", onUp);
+        col.removeEventListener("pointerup", onEnd);
+        col.removeEventListener("pointercancel", onEnd);
         if (!preview) return;
-        const text = preview.textContent ?? "";
         preview.remove();
         preview = null;
-        if (!draggingCreate) return;
+        // A cancelled selection is discarded; the next tap is a new gesture.
+        if (ev2.type === "pointercancel") return;
         suppressClick = true;
         const a = Math.min(startMin0, snapMin(ev2.clientY));
         const b = Math.max(startMin0, snapMin(ev2.clientY));
@@ -284,11 +277,10 @@ export function renderTimeGrid(
           // 划动距离不足一个对齐步长:退化为普通点击新建
           deps.onCreateAt(dateKey(d), minToHHMM(a));
         }
-        void text;
       };
       col.addEventListener("pointermove", onMove);
-      col.addEventListener("pointerup", onUp);
-      col.addEventListener("pointercancel", onUp);
+      col.addEventListener("pointerup", onEnd);
+      col.addEventListener("pointercancel", onEnd);
     });
     dayCols.push(col);
   }
@@ -319,7 +311,7 @@ export function renderTimeGrid(
       // 结束在次日(跨零点片段)→ 画到当天底,否则"时:分"折算成 0 点只剩小块
       let endOfDayMin = end.getHours() * 60 + end.getMinutes();
       if (dateKey(end) > dateKey(start)) endOfDayMin = win.to * 60;
-      const endMin = Math.min(win.to * 60, Math.max(endOfDayMin, startMin + 20));
+      const endMin = Math.min(win.to * 60, Math.max(endOfDayMin, startMin + MIN_DUR_MIN));
       if (endMin <= startMin) continue;
       // 无分类的日程用强调色(而不是灰色):iCloud 同步来的日程大多没有分类字段
       const color = occ.event.category ? categoryColor(occ.event.category) : "";
@@ -354,6 +346,17 @@ export function renderTimeGrid(
       let startY = 0;
       const baseStart = startMin;
       const baseEnd = endMin;
+      // The block has a minimum hit area, but moving it must not write that
+      // drawn height as the event's duration. Compare floating wall clocks,
+      // not elapsed milliseconds (the fixed grid represents civil time).
+      const clockSeconds = (d: Date) => d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+      const savedSeconds = occ.end && !occ.partialTimedGrid
+        ? (dateKey(end) > dateKey(start) ? 86400 : 0) + clockSeconds(end) - clockSeconds(start) : 0;
+      const moveSeconds = savedSeconds > 0 ? savedSeconds : (baseEnd - baseStart) * 60;
+      const clampMove = (minute: number) =>
+        Math.min(Math.max(minute, win.from * 60), win.to * 60 - Math.ceil(moveSeconds / 60));
+      const moveHeight = (minute: number) =>
+        Math.min(Math.max(moveSeconds / 60, savedSeconds > 0 ? MIN_DUR_MIN : 0), win.to * 60 - minute);
       let prevStart = startMin; // 最近一次预览分钟
       let prevEnd = endMin;
       let colHeight = 1;
@@ -378,9 +381,9 @@ export function renderTimeGrid(
         if (!ghost) return;
         const wrapRect = colsWrap.getBoundingClientRect();
         const wrapH = wrapRect.height || 1;
-        const dur = baseEnd - baseStart;
         const rawMin = win.from * 60 + ((e.clientY - wrapRect.top) / wrapH) * span;
-        const ghostMin = Math.min(Math.max(snapTo(rawMin, GHOST_SNAP_MIN), win.from * 60), win.to * 60 - dur);
+        const ghostMin = clampMove(snapTo(rawMin, GHOST_SNAP_MIN));
+        ghost.style.height = `${(moveHeight(ghostMin) / span) * 100}%`;
         const topPx = ((ghostMin - win.from * 60) / span) * wrapH;
         const leftPx = Math.min(Math.max(e.clientX - wrapRect.left - ghostW / 2, 0), Math.max(wrapRect.width - ghostW, 0));
         ghost.style.top = `${topPx}px`;
@@ -429,16 +432,15 @@ export function renderTimeGrid(
         // 像素位移(含手势期间的滚动量)→ 分钟位移,实时更新预览(move 整体平移 / resize 只改底部)
         const dScroll = scroller ? scroller.scrollTop - scrollTop0 : 0;
         const deltaMin = (dy + dScroll) * (span / colHeight);
-        const dur = baseEnd - baseStart;
         if (mode === "move") {
-          prevStart = Math.min(Math.max(baseStart + deltaMin, win.from * 60), win.to * 60 - dur);
-          prevEnd = prevStart + dur;
+          prevStart = clampMove(baseStart + deltaMin);
+          prevEnd = prevStart + moveSeconds / 60;
         } else {
           prevStart = baseStart;
           prevEnd = Math.min(Math.max(baseEnd + deltaMin, baseStart + MIN_DUR_MIN), win.to * 60);
         }
         block.style.top = `${((prevStart - win.from * 60) / span) * 100}%`;
-        block.style.height = `${((prevEnd - prevStart) / span) * 100}%`;
+        block.style.height = `${((mode === "move" ? moveHeight(prevStart) : prevEnd - prevStart) / span) * 100}%`;
         block.textContent = `${minToHHMM(prevStart)}–${minToHHMM(prevEnd)} ${occ.event.title}`;
         if (ghost) moveGhost(e); // 幽灵跟随指针(跨列预览)
       });
@@ -456,18 +458,28 @@ export function renderTimeGrid(
           ghost.remove(); // 幽灵用完即撤(提交后的块重建由 onMove 触发重渲染接管)
           ghost = null;
         }
-        if (!commit) {
-          // 取消(如 pointercancel):还原到原位并恢复可见
+        const restore = () => {
           block.removeClass("is-drag-source");
           block.style.top = `${((baseStart - win.from * 60) / span) * 100}%`;
           block.style.height = `${((baseEnd - baseStart) / span) * 100}%`;
+        };
+        if (!commit) { restore(); return; }
+        suppressClick = true; // 抑制随后的原生 click
+        window.setTimeout(() => {
+          suppressClick = false; // 兜底:click 未派发(如被弹窗拦截)时防残留吞掉后续点击
+        }, 0);
+        // Moving or resizing a day slice would commit the slice as the entire event.
+        if (occ.partialTimedGrid) {
+          restore();
+          new Notice(t("notice.partialGridDrag"));
           return;
         }
-        // 对齐 + 窗口约束(20 分钟下限),按目标列日期构造本地墙钟 ISO
-        const dur = baseEnd - baseStart;
+        // Resizing intentionally uses the 20-minute minimum. A move keeps
+        // the exact wall-clock duration from the complete persisted interval.
         let newStart: number;
         let newEnd: number;
-        let isoDay = dateKey(d); // 缺省:原列日期
+        let endSecond = 0;
+        let targetDay = d; // 缺省:原列日期
         if (mode === "resize") {
           newStart = baseStart;
           newEnd = Math.min(Math.max(snapTo(prevEnd, SNAP_MIN), baseStart + MIN_DUR_MIN), win.to * 60);
@@ -476,24 +488,22 @@ export function renderTimeGrid(
           const wrapRect = colsWrap.getBoundingClientRect();
           const tCol = colIndexAt(wrapRect, up.clientX, days.length);
           const rawMin = win.from * 60 + ((up.clientY - wrapRect.top) / (wrapRect.height || 1)) * span;
-          newStart = Math.min(Math.max(snapTo(rawMin, GHOST_SNAP_MIN), win.from * 60), win.to * 60 - dur);
-          newEnd = newStart + dur;
-          isoDay = dateKey(days[tCol]);
+          newStart = clampMove(snapTo(rawMin, GHOST_SNAP_MIN));
+          targetDay = days[tCol];
         } else {
-          newStart = Math.min(Math.max(snapTo(prevStart, SNAP_MIN), win.from * 60), win.to * 60 - dur);
-          newEnd = newStart + dur;
+          newStart = clampMove(snapTo(prevStart, SNAP_MIN));
         }
-        // 分钟可超过 1440(拖到窗口底缘):用真实日期进位,避免 24:00 回绕成 00:00
-        const toIso = (min: number) => {
-          const dayStart = parseLocal(`${isoDay}T00:00:00`);
-          const d = new Date(dayStart.getTime() + min * 60_000);
-          return `${dateKey(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}:00`;
-        };
-        suppressClick = true; // 抑制随后的原生 click
-        window.setTimeout(() => {
-          suppressClick = false; // 兜底:click 未派发(如被弹窗拦截)时防残留吞掉后续点击
-        }, 0);
-        deps.onMove(occ, toIso(newStart), toIso(newEnd));
+        if (mode === "move") {
+          newEnd = newStart + Math.floor(moveSeconds / 60);
+          endSecond = moveSeconds % 60;
+        }
+        const start = gridWallIso(targetDay, newStart), end = gridWallIso(targetDay, newEnd!, endSecond);
+        if (start === null || end === null) {
+          restore();
+          new Notice(t("notice.invalidGridDrop"));
+          return;
+        }
+        deps.onMove(occ, start, end);
         // 保险:onMove 的实现若未触发重渲染,原块不能停留在隐藏态
         block.removeClass("is-drag-source");
       };

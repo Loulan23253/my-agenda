@@ -1,10 +1,11 @@
 import { t } from "../l10n/strings";
 import ICAL from "ical.js";
+import { toLocalIso } from "../kernel/dates";
 import type { CalendarEvent } from "../model/event";
 
 /** iCalendar 文本 → v2 事件(取 VEVENT;VALARM 映射为提醒分钟)。 */
 export function parseIcsToEvents(icsText: string, idPrefix = "", diagnostics?: { skipped: number }): CalendarEvent[] {
-  const out: CalendarEvent[] = [];
+  const byId = new Map<string, CalendarEvent>();
   const jcal: unknown = ICAL.parse(icsText);
   const comp = new ICAL.Component(jcal as string | unknown[]);
   if (comp.name !== "vcalendar") throw new Error("Expected a VCALENDAR resource");
@@ -92,23 +93,27 @@ export function parseIcsToEvents(icsText: string, idPrefix = "", diagnostics?: {
       ev2.recurrenceId = value.isDate ? value.toString().slice(0, 10) : icalToLocalIso(value, rid.getFirstParameter("tzid"));
       ev2.repeats = undefined;
       overrides.push(ev2);
-    } else if (!out.some((e) => e.id === ev2.id)) out.push(ev2);
+    } else if (!byId.has(ev2.id)) byId.set(ev2.id, ev2);
     } catch {
       if (diagnostics) diagnostics.skipped++;
       // 毒块隔离:解析失败的事件跳过,不影响其余事件
     }
   }
+  const seen = new Map<string, Set<string>>();
   for (const override of overrides) {
-    let master = out.find((e) => e.id === override.id);
+    let master = byId.get(override.id);
     if (!master) {
       // 无主系列的资源仍按一个 UID 存储，保留全部例外。
       master = { ...override, recurrenceOverrides: [] };
-      out.push(master);
+      byId.set(master.id, master);
     }
-    master.recurrenceOverrides ??= [];
-    if (!master.recurrenceOverrides.some((o) => o.recurrenceId === override.recurrenceId)) master.recurrenceOverrides.push(override);
+    let ids = seen.get(override.id);
+    if (!ids) seen.set(override.id, ids = new Set());
+    if (ids.has(override.recurrenceId!)) continue;
+    ids.add(override.recurrenceId!);
+    (master.recurrenceOverrides ??= []).push(override);
   }
-  return out;
+  return [...byId.values()];
 }
 
 /** 从 ORGANIZER/ATTENDEE 属性整理出 "名字 <邮箱>"(缺一项则省略)。 */
@@ -129,12 +134,19 @@ function personFromProperty(prop: ICAL.Property): string {
 }
 
 /** 某时区在给定 UTC 时刻的偏移(分钟)。用 Intl 内置 IANA 数据,不依赖 ical.js 的时区注册。 */
+const zoneFormats = new Map<string, Intl.DateTimeFormat>();
 function zoneOffsetMinutes(tzid: string, utcMs: number): number {
-  const dtf = new Intl.DateTimeFormat("en-US", {
-    timeZone: tzid, hour12: false,
-    year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit",
-  });
+  if (tzid === "UTC") return 0;
+  let dtf = zoneFormats.get(tzid);
+  if (!dtf) {
+    dtf = new Intl.DateTimeFormat("en-US", {
+      timeZone: tzid, hour12: false,
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+    });
+    if (zoneFormats.size >= 32) zoneFormats.clear();
+    zoneFormats.set(tzid, dtf);
+  }
   const parts = dtf.formatToParts(new Date(utcMs));
   const get = (ty: string) => Number(parts.find((x) => x.type === ty)?.value ?? 0);
   const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second"));
@@ -158,8 +170,7 @@ export function icalToLocalIso(t: ICAL.Time, tzid?: string): string {
       const off1 = zoneOffsetMinutes(effTzid, wallMs);
       const instant = wallMs - off1 * 60_000;
       const off2 = zoneOffsetMinutes(effTzid, instant);
-      const d = new Date(wallMs - off2 * 60_000);
-      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+      return toLocalIso(new Date(wallMs - off2 * 60_000));
     }
   } catch {
     /* 时区换算失败按 floating 墙钟兜底 */

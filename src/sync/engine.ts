@@ -69,8 +69,6 @@ interface ScanResult {
   missing: CalendarRoute[];
   /** 本轮做过全量 REPORT 的日历 id:只有这些日历的"缺席"才可信为已删除。 */
   complete: Set<string>;
-  /** 全量回退后令牌确认失效的日历 id(持久化时清除 syncToken)。 */
-  tokenCleared: Set<string>;
 }
 
 
@@ -99,7 +97,6 @@ export class SyncEngine {
     const tokens: Record<string, string | undefined> = {};
     const missing: CalendarRoute[] = [];
     const complete = new Set<string>();
-    const tokenCleared = new Set<string>();
 
     for (const route of deps.routes) {
       const token = forceFull.has(route.id) ? undefined : deps.journal.calendars[route.id]?.syncToken;
@@ -121,7 +118,8 @@ export class SyncEngine {
             continue;
           }
           if (res.status < 200 || res.status >= 300) throw new Error(`HTTP ${res.status}`);
-          const entries = parseSyncChanges(res.text, route.url);
+          const doc = parseMultistatusDocument(res.text);
+          const entries = parseSyncChanges(doc, route.url);
           const changed = [...new Set(entries.filter((e) => !e.deleted).map((e) => new URL(e.href, route.url).toString()))];
           for (const entry of entries) if (entry.deleted) deleted.add(new URL(entry.href, route.url).toString());
           const fetched = new Set<string>();
@@ -158,7 +156,7 @@ export class SyncEngine {
             }
           }
           if (changed.some((href) => !fetched.has(href))) throw new Error("日程拉取不完整");
-          const nextToken = parseSyncToken(res.text);
+          const nextToken = parseSyncToken(doc);
           for (const [id, item] of staged) byUid.set(id, item);
           for (const href of deleted) deletedHrefs.add(href);
           tokens[route.id] = nextToken || undefined;
@@ -168,6 +166,17 @@ export class SyncEngine {
         }
       }
       if (!incrementalOk) {
+        // Capture the cursor BEFORE reading the snapshot. A cursor fetched afterwards
+        // could skip changes made while calendar-query was in progress (RFC 6578).
+        let snapshotToken: string | undefined;
+        try {
+          const probe = await deps.http({
+            url: route.url, method: "PROPFIND",
+            headers: authHeaders(route.auth, { Depth: "0", "Content-Type": XML_CT }),
+            body: '<d:propfind xmlns:d="DAV:"><d:prop><d:sync-token/></d:prop></d:propfind>',
+          });
+          if (probe.status >= 200 && probe.status < 300) snapshotToken = parseCollectionSyncToken(probe.text, route.url);
+        } catch { /* Services without WebDAV Sync still use a fully validated snapshot. */ }
         const res = await deps.http({
           url: route.url, method: "REPORT",
           headers: authHeaders(route.auth, { Depth: "1", "Content-Type": XML_CT }),
@@ -180,12 +189,11 @@ export class SyncEngine {
         // 先校验所有资源，再将缺席视为删除；坏资源绝不作为删除依据。
         const items = parseMultistatusCalendarData(res.text, route.url);
         for (const item of items) byUid.set(item.event.id, item);
-        tokens[route.id] = undefined;
-        tokenCleared.add(route.id);
+        tokens[route.id] = snapshotToken;
         complete.add(route.id);
       }
     }
-    return { byUid, deletedHrefs, tokens, missing, complete, tokenCleared };
+    return { byUid, deletedHrefs, tokens, missing, complete };
   }
 
   // ── 主流程 ──
@@ -194,7 +202,7 @@ export class SyncEngine {
     const { deps } = this;
     const summary: SyncSummary = { pulled: 0, pushed: 0, created: 0, deleted: 0, conflicts: 0, adopted: 0, failed: 0, unmapped: 0, months: [] };
     const read = await deps.notes.loadAll();
-    const local = [...read.events];
+    const local = read.events;
     const loadedIds = new Set(local.map(event => event.id));
     const forceFull = new Set(Object.entries(deps.journal.events)
       .filter(([id, entry]) => entry.state !== "pendingDelete" && !loadedIds.has(id))
@@ -242,19 +250,11 @@ export class SyncEngine {
     const toApply: CalendarEvent[] = [];
     const toDeleteRemote: { id: EventId; href: string; etag: string }[] = [];
     const dropLocally = new Set<EventId>();
-    const localIds = new Set(local.map((e) => e.id));
 
     // ① 逐条本地日程做三方对账
     for (const ev of local) {
       const entry: JournalEntry | undefined = deps.journal.events[ev.id];
       const remoteItem = remoteByUid.get(ev.id);
-
-      if (remote.deletedHrefs.has(entry?.href ?? "")) {
-        // 服务器已删除该资源 → 跟随删除(本地块 + 账本)
-        dropLocally.add(ev.id);
-        journalRemove(deps.journal, ev.id);
-        continue;
-      }
 
       if (!entry) {
         if (remoteItem) {
@@ -280,82 +280,48 @@ export class SyncEngine {
         continue;
       }
 
-      // "缺席=已删除"只在事件所属日历本轮做过全量拉取时成立;
-      // 增量轮只返回有变化的资源,未变化的事件缺席是正常的,绝不能清账本
-      const entryRoute = routeById(entry.calendarId);
-      const canTrustAbsence = !!entryRoute && remote.complete.has(entryRoute.id);
-      const remoteItemExists = remoteItem !== undefined;
-      const remoteDeleted = canTrustAbsence && !remoteItemExists;
-      const remoteChanged = remoteItemExists && remoteItem.etag !== entry.etag;
-      const remoteDirty = remoteDeleted || remoteChanged;
-      const localDirty = (await contentFingerprint(ev)) !== entry.pushedFingerprint;
-
-      // 归属校验:远端资源不属于账本登记的日历(同 UID 被复制到多个日历)→
-      // 本轮完全跳过该事件,不做任何方向的同步,避免拉取覆盖与跨日历误推
-      if (remoteItem && entryRoute && !remoteItem.href.startsWith(entryRoute.url.replace(/\/$/, "") + "/") && !remoteItem.href.startsWith(entryRoute.url)) {
+      const route = routeById(entry.calendarId);
+      if (!route) continue; // Disabled or unknown calendar.
+      if (remoteItem && !remoteItem.href.startsWith(route.url.replace(/\/$/, "") + "/")) {
         deps.notify(`日程「${ev.title}」在多个日历中重复,已跳过同步`);
         continue;
       }
-      if (!entryRoute) {
-        // 停用/未知日历:数据原地保留,不推送不拉取
-        continue;
-      }
-      const route = entryRoute;
-
-      if (localDirty && remoteDirty) {
+      // Absence in an incremental report is not a deletion. A new href for the
+      // same UID supersedes the tombstone of its old resource.
+      const deleted = !remoteItem && (remote.complete.has(route.id) || remote.deletedHrefs.has(entry.href ?? ""));
+      const changed = remoteItem && (remoteItem.etag !== entry.etag || remoteItem.href !== entry.href);
+      const localDirty = (await contentFingerprint(ev)) !== entry.pushedFingerprint;
+      let push = localDirty;
+      if (localDirty && (deleted || changed)) {
         summary.conflicts++;
-        const pick = await deps.askConflict({
+        const choice = await deps.askConflict({
           title: ev.title,
           mine: describe(ev),
-          theirs: remoteDeleted ? t("sync.serverDeleted") : describe(remoteItem?.event ?? ev),
+          theirs: remoteItem ? describe(remoteItem.event) : t("sync.serverDeleted"),
         });
-        if (!pick) { deferredCalendars.add(route.id); continue; }
-        if (pick === "mine") {
-          if (remoteDeleted) {
-            toPush.push({ ev, route, isNew: true }); // 服务器没了 → 重新创建
-          } else {
-            toPush.push({ ev, route, href: remoteItem?.href, ifMatch: remoteItem?.etag ?? entry.etag, isNew: false });
-          }
-        } else if (remoteDeleted) {
-          dropLocally.add(ev.id);
-          journalRemove(deps.journal, ev.id);
-          summary.deleted++;
-        } else if (remoteItem) {
-          toApply.push(remoteItem.event);
-          journalPut(deps.journal, ev.id, {
-            ...entry,
-            etag: remoteItem.etag,
-            pushedFingerprint: await contentFingerprint(remoteItem.event),
-          });
-        }
-        continue;
+        if (!choice) { deferredCalendars.add(route.id); continue; }
+        push = choice === "mine";
       }
-      if (localDirty) {
-        const route = routeById(entry.calendarId);
-        if (!route) continue; // 该日历已停用:事件暂停同步(本地与远端数据都保留)
-        // isNew 仅在全量确认远端缺席时成立;增量轮"未返回"≠"不存在"——
-        // 按 isNew=true 推到 uid 落点 URL 会在服务器留下同 UID 双资源
-        toPush.push({ ev, route, href: remoteItem?.href, ifMatch: remoteItem?.etag ?? entry.etag, isNew: remoteDeleted });
-      } else if (remoteDirty) {
-        if (remoteItem) {
-          toApply.push(remoteItem.event);
-          journalPut(deps.journal, ev.id, {
-            ...entry,
-            etag: remoteItem.etag,
-            pushedFingerprint: await contentFingerprint(remoteItem.event),
-          });
-          summary.pulled++;
-        } else {
-          dropLocally.add(ev.id);
-          journalRemove(deps.journal, ev.id);
-          summary.deleted++;
-        }
+      if (push) {
+        // Only an explicit or fully verified deletion authorizes a create.
+        toPush.push({ ev, route, href: remoteItem?.href, ifMatch: remoteItem?.etag ?? entry.etag, isNew: deleted });
+      } else if (deleted) {
+        dropLocally.add(ev.id);
+        journalRemove(deps.journal, ev.id);
+        summary.deleted++;
+      } else if (remoteItem && changed) {
+        toApply.push(remoteItem.event);
+        journalPut(deps.journal, ev.id, {
+          ...entry, href: remoteItem.href, etag: remoteItem.etag,
+          pushedFingerprint: await contentFingerprint(remoteItem.event),
+        });
+        if (!localDirty) summary.pulled++; // User-resolved conflicts are counted separately.
       }
     }
 
     // ② 远端新增(本地与账本都没见过)
     for (const [id, item] of remoteByUid) {
-      if (localIds.has(id) || deps.journal.events[id]) continue;
+      if (loadedIds.has(id) || deps.journal.events[id]) continue;
       toApply.push(item.event);
       journalPut(deps.journal, id, {
         calendarId: ownerOf(item.href)?.id ?? "",
@@ -368,11 +334,11 @@ export class SyncEngine {
     }
 
     // ③ 本地已删除(账本仍在)→ 删除远端
-    // 本轮刚拉取/收养(toApply)与待推送(toPush)的事件不在 localIds(加载先于收养),
+    // 本轮刚拉取/收养(toApply)与待推送(toPush)的事件不在 loadedIds(加载先于收养),
     // 但绝不能被当"本地已删"清掉——否则 iPhone 上新建的日程会被下一轮同步当场吃掉。
     const touched = new Set<string>([...toApply.map((x) => x.id), ...toPush.map((j) => j.ev.id)]);
     for (const [id, entry] of Object.entries(deps.journal.events)) {
-      if (localIds.has(id) || dropLocally.has(id) || touched.has(id)) continue;
+      if (loadedIds.has(id) || dropLocally.has(id) || touched.has(id)) continue;
       const remoteItem = remoteByUid.get(id);
       // 文件夹移动、iCloud 索引延迟和文件暂时缺失都不是删除指令。
       // 只有用户在插件内明确删除（pendingDelete）才允许删除云端。
@@ -389,11 +355,7 @@ export class SyncEngine {
     }
 
     // 服务器已删除的事件:本地块真正移除(否则下轮无账本会被当新增复活)
-    if (dropLocally.size) {
-      await deps.notes.removeByUids(dropLocally, read.originals);
-      for (let i = local.length - 1; i >= 0; i--) if (dropLocally.has(local[i].id)) local.splice(i, 1);
-      for (const id of dropLocally) localIds.delete(id);
-    }
+    if (dropLocally.size) await deps.notes.removeByUids(dropLocally, read.originals);
 
     // ④ 先落盘"拉取/收养"(本地写),再发布服务器写
     // 分类跟随日历映射:日历配置了分类时,覆盖事件自带的 VEVENT CATEGORIES,
@@ -560,13 +522,12 @@ export class SyncEngine {
 
     for (const [id, token] of Object.entries(remote.tokens)) {
       if (deferredCalendars.has(id)) continue;
-      const url = deps.routes.find((r) => r.id === id)?.url ?? "";
-      if (token) deps.journal.calendars[id] = { url, syncToken: token };
-    }
-    // 全量回退确认令牌失效的日历:清除 syncToken(下轮重试增量,而非永久全量)
-    for (const id of remote.tokenCleared) {
-      if (deferredCalendars.has(id)) continue;
-      if (deps.journal.calendars[id]) deps.journal.calendars[id] = { url: deps.journal.calendars[id]?.url ?? "", syncToken: "" };
+      if (token) {
+        const url = deps.routes.find((r) => r.id === id)?.url ?? "";
+        deps.journal.calendars[id] = { url, syncToken: token };
+      } else if (remote.complete.has(id) && deps.journal.calendars[id]) {
+        deps.journal.calendars[id].syncToken = "";
+      }
     }
 
     await deps.saveJournal();
@@ -584,12 +545,30 @@ function localName(el: Element): string {
   return el.localName ?? el.tagName.replace(/^.*:/, "");
 }
 
-function parseSyncToken(xml: string): string | null {
-  const doc = parseMultistatusDocument(xml);
-  for (const el of Array.from(doc.getElementsByTagName("*"))) {
-    if (localName(el) === "sync-token") return (el.textContent || "").trim() || null;
+function parseSyncToken(doc: Document): string | null {
+  for (const el of Array.from(doc.documentElement.children)) {
+    if (el.namespaceURI === "DAV:" && localName(el) === "sync-token") return (el.textContent || "").trim() || null;
   }
   return null;
+}
+
+/** A Depth:0 property probe must describe the requested collection and a successful property. */
+function parseCollectionSyncToken(xml: string, baseUrl: string): string | undefined {
+  const doc = parseMultistatusDocument(xml);
+  for (const response of Array.from(doc.documentElement.children)) {
+    if (localName(response) !== "response") continue;
+    const href = Array.from(response.children).find(el => localName(el) === "href")?.textContent?.trim();
+    if (!href || !isCalendarCollection(href, baseUrl)) continue;
+    for (const propstat of Array.from(response.children)) {
+      if (localName(propstat) !== "propstat") continue;
+      const status = Array.from(propstat.children).find(el => localName(el) === "status")?.textContent ?? "";
+      if (!/^HTTP\/\S+\s+2\d\d\b/i.test(status.trim())) continue;
+      for (const el of Array.from(propstat.getElementsByTagName("*"))) {
+        if (el.namespaceURI === "DAV:" && localName(el) === "sync-token" && el.parentElement?.localName === "prop") return el.textContent?.trim() || undefined;
+      }
+    }
+  }
+  return undefined;
 }
 
 interface SyncChange {
@@ -597,8 +576,7 @@ interface SyncChange {
   deleted: boolean;
 }
 
-function parseSyncChanges(xml: string, baseUrl: string): SyncChange[] {
-  const doc = parseMultistatusDocument(xml);
+function parseSyncChanges(doc: Document, baseUrl: string): SyncChange[] {
   const out: SyncChange[] = [];
   for (const el of Array.from(doc.getElementsByTagName("*"))) {
     if (localName(el) !== "response") continue;
@@ -609,7 +587,7 @@ function parseSyncChanges(xml: string, baseUrl: string): SyncChange[] {
       const tag = localName(child);
       if (tag === "href" && !href) href = (child.textContent || "").trim();
       else if (tag === "getetag") hasEtag = true;
-      else if (tag === "status" && (child.textContent || "").includes("404")) status404 = true;
+      else if (tag === "status" && child.parentElement === el && /^HTTP\/\S+\s+404\b/i.test((child.textContent || "").trim())) status404 = true;
     }
     if (href && isCalendarCollection(href, baseUrl)) continue;
     if (!href || (!hasEtag && !status404)) throw new Error("日历增量响应不完整");

@@ -51,6 +51,7 @@ export function renderMiniCal(container: HTMLElement, opts: MiniCalOptions): voi
       if (day.getMonth() !== m) cell.classList.add("is-other");
       const num = createDiv({ cls: "ag2-minical-num", text: String(day.getDate()) });
       const k = dateKey(day);
+      num.dataset.ag2Date = k;
       if (k === todayK) num.classList.add("is-today");
       if (k === selK) num.classList.add("is-selected");
       cell.appendChild(num);

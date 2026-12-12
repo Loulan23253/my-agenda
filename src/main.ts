@@ -16,7 +16,7 @@ import { buildIcs } from "./core/ics-export";
 import { expandOccurrences, type Occurrence } from "./core/occurrences";
 import { parseLocal as parseLocalDate } from "./kernel/dates";
 import { AgendaPanelView, PANEL_VIEW_TYPE, type SyncStatus } from "./ui/panel";
-import {  askConflict, openSyncHistory, askChoice, openEventEditor , openDiscoverModal } from "./ui/modals";
+import { askConflict, openSyncHistory, askChoice, openEventEditor, openDiscoverModal } from "./ui/modals";
 import { QuickAddModal } from "./ui/quick-add-modal";
 import { applyInjection, buildInjectList, listInjectedTasks, listSkippedTasks, skipInjectedTask, restoreSkippedTask } from "./ui/inject";
 import { observeInjectedPreview, injectionEditorExtension, type InjectionActions } from "./ui/inject-controls";
@@ -28,7 +28,7 @@ import { planRecurringMove, type RecurMovePick } from "./core/recurrence-move";
 import { setCategoryColors } from "./ui/palette";
 import { dateKey, startOfDay, addDays, parseLocal } from "./kernel/dates";
 import { rebaseRuleOnMove } from "./core/recurrence-rebase";
-import { shiftIsoDays } from "./kernel/dates";
+import { shiftIsoDays, shiftMonthWallTime } from "./kernel/dates";
 import type { CalendarEvent } from "./model/event";
 
 
@@ -53,6 +53,7 @@ export default class MyAgendaPluginV2 extends Plugin {
   private storageFolder = "";
   private journal: SyncJournal = EMPTY_JOURNAL;
   private cache: { events: CalendarEvent[] } | null = null;
+  private pendingCacheRead: object | null = null;
   private unreadableSignature = "";
   private monthActivity: MonthActivity[] = [];
   private syncInFlight = false;
@@ -80,7 +81,7 @@ export default class MyAgendaPluginV2 extends Plugin {
 
     this.registerView(PANEL_VIEW_TYPE, (leaf: WorkspaceLeaf) =>
       new AgendaPanelView(leaf, {
-        loadEvents: () => this.loadEvents(),
+        loadEvents: () => this.cache?.events ?? this.loadEvents(),
         settings: () => this.settings,
         syncNow: () => void this.syncNow(),
         syncStatus: () => this.syncState,
@@ -102,6 +103,7 @@ export default class MyAgendaPluginV2 extends Plugin {
               : undefined,
             { defaultCategory: this.settings.defaultCategory, defaultReminderMinutes: this.settings.defaultReminderMinutes, categories: this.enabledCalendarCategories() },
             defaultStartHHMM,
+            defaultEndHHMM,
           ),
         pendingLocal: () => this.pendingLocalCount(),
         provider: () => this.settings.provider,
@@ -159,7 +161,7 @@ export default class MyAgendaPluginV2 extends Plugin {
       name: t("cmd.quickAdd"),
       callback: () =>
         new QuickAddModal(this.app, {
-          onSave: (ev) => void this.saveEventsList([ev]),
+          onSave: (ev) => this.saveEventsList([ev]),
           defaults: { defaultCategory: this.settings.defaultCategory, defaultReminderMinutes: this.settings.defaultReminderMinutes, categories: this.enabledCalendarCategories() },
         }).open(),
     });
@@ -181,7 +183,7 @@ export default class MyAgendaPluginV2 extends Plugin {
     this.restartAutoSync();
     // 提醒轮询由 startReminderPolling 的 60s 定时器统一负责(此前双定时器并存,重复展开浪费)
     this.app.workspace.onLayoutReady(() => {
-      this.startReminderPolling(); void this.catchUpInjection();
+      this.startReminderPolling(); void this.refreshTodayInjection(true);
       for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
         if (leaf.view instanceof MarkdownView && leaf.view.file && /^\d{4}-\d{2}-\d{2}\.md$/.test(leaf.view.file.name) && this.inInjectScope(leaf.view.file.path)) {
           leaf.view.previewMode.rerender(true);
@@ -294,7 +296,7 @@ export default class MyAgendaPluginV2 extends Plugin {
 
   private touchCache(path: string): void {
     if (path === this.settings.folder || path.startsWith(this.settings.folder + "/")) {
-      this.cache = null;
+      this.invalidate();
       // 外部改动(iCloud/Sync/手改)后节流刷新常开面板,避免显示陈旧数据
       if (!this.touchRefreshTimer) {
         this.touchRefreshTimer = window.setTimeout(() => {
@@ -331,7 +333,12 @@ export default class MyAgendaPluginV2 extends Plugin {
   private loadEvents(): Promise<CalendarEvent[]> {
     // 记忆化:v1 的教训——切视图不该每轮全量读盘;失效由文件事件/写入/同步驱动
     if (this.cache) return Promise.resolve(this.cache.events);
+    const request = {};
+    this.pendingCacheRead = request;
     return this.notes.loadAll().then((r) => {
+      // Preserve each caller’s snapshot; only the latest still-valid read may publish cache or notices.
+      if (this.pendingCacheRead !== request) return r.events;
+      this.pendingCacheRead = null;
       this.cache = { events: r.events };
       const signature = JSON.stringify(r.unreadable);
       if (r.skipped && signature !== this.unreadableSignature) {
@@ -344,6 +351,7 @@ export default class MyAgendaPluginV2 extends Plugin {
   }
 
   private invalidate(): void {
+    this.pendingCacheRead = null;
     this.cache = null;
   }
 
@@ -503,10 +511,19 @@ export default class MyAgendaPluginV2 extends Plugin {
     await this.notes.saveChanges(changed, read);
   }
 
+  private refuseExceptionalMonthShift(master: CalendarEvent | undefined): boolean {
+    if (!master?.recurrenceOverrides?.length && !master?.skippedDates?.length) return false;
+    new Notice(t("recurrence.monthSeriesExceptions"), 8000);
+    return true;
+  }
+
   /** 保存一批日程(新建/编辑/重复实例拆分),写月度文件 + 账本置脏 + 触发同步。 */
-  private async saveEventsList(events: CalendarEvent[]): Promise<void> {
+  private async saveEventsList(events: CalendarEvent[], monthSeriesShiftId?: string): Promise<void> {
     const read = await this.notes.loadAll();
     const updatedById = new Map(read.events.map(e => [e.id, e]));
+    // The scope dialog yields. The same fresh read used for this write may now
+    // contain an exception not present when the drag was first resolved.
+    if (monthSeriesShiftId !== undefined && this.refuseExceptionalMonthShift(updatedById.get(monthSeriesShiftId))) return;
     events = events.map((ev) => {
       const master = updatedById.get(ev.id);
       const updated = ev.recurrenceId && master
@@ -551,6 +568,9 @@ export default class MyAgendaPluginV2 extends Plugin {
       return;
     }
     if (current.repeats?.rule) {
+      // A cross-midnight UI slice does not contain the original interval. A
+      // guessed exclusion may delete a different occurrence, or shorten the move.
+      if (occ.partialTimedRepeat) { new Notice(t("recurrence.partialDrag")); return; }
       const occDay = dateKey(parseLocal(occ.start));
       const anchorDay = dateKey(parseLocal(current.startsAt));
       // 拖后续实例 → 只动该实例(原日期 EXDATE + 新位置单次例外),锚点不动;
@@ -573,54 +593,62 @@ export default class MyAgendaPluginV2 extends Plugin {
     const fromDay = dateKey(parseLocalDate(occ.start));
     const toKey = dateKey(toDay);
     if (fromDay === toKey) return;
-    const delta = Math.round((parseLocal(toKey).getTime() - parseLocal(fromDay).getTime()) / 86400000);
+    // Month pills span only their visible day. Never use such a slice as a
+    // multi-day recurring event's identity or duration, even its first slice.
+    // Overrides carry their own actual interval, not the master's length.
+    if (occ.event.isAllDay && (occ.event.repeats?.rule || occ.event.recurrenceId)) {
+      const start = occ.event.recurrenceId ? occ.event.startsAt : (occ.wholeInstance?.start ?? occ.start);
+      const end = occ.event.recurrenceId ? occ.event.endsAt : (occ.wholeInstance?.end ?? occ.end);
+      // Exclusive all-day ends are civil dates (a day may be 23 or 25 hours).
+      if (end && end > dateKey(addDays(parseLocal(start), 1))) {
+        new Notice(t("recurrence.multiDayMonthDrag"), 8000);
+        return;
+      }
+    }
+    const delta = occ.event.isAllDay
+      ? Math.round((parseLocal(toKey).getTime() - parseLocal(fromDay).getTime()) / 86400000)
+      : (Date.parse(toKey + "T00:00:00Z") - Date.parse(fromDay + "T00:00:00Z")) / 86400000;
+    const moveRange = (start: string, end?: string) => {
+      const shift = occ.event.isAllDay ? shiftIsoDays : shiftMonthWallTime;
+      const startsAt = shift(start, delta);
+      const endsAt = end ? shift(end, delta) : undefined;
+      if (startsAt === null || endsAt === null) {
+        new Notice(t("notice.invalidGridDrop"));
+        return null;
+      }
+      return { startsAt, endsAt };
+    };
     const current = (await this.loadEvents()).find((e) => e.id === occ.event.id);
     if (!current) return;
     if (occ.event.recurrenceId) {
-      await this.saveEventsList([{ ...occ.event, startsAt: shiftIsoDays(occ.event.startsAt, delta),
-        endsAt: occ.event.endsAt ? shiftIsoDays(occ.event.endsAt, delta) : undefined }]);
+      const range = moveRange(occ.event.startsAt, occ.event.endsAt);
+      if (range) await this.saveEventsList([{ ...occ.event, ...range }]);
       return;
     }
     if (current.repeats?.rule) {
+      if (occ.partialTimedRepeat) { new Notice(t("recurrence.partialDrag")); return; }
+      // First validate the instance being dropped. Only a series choice also
+      // changes the master's interval, which may land on a different clock transition.
+      const range = moveRange(occ.start, occ.end);
+      if (!range) return;
       const pick = await askChoice(this.app, t("recurrence.choice"), [
         { label: t("recurrence.series"), value: "series" },
         { label: t("recurrence.single"), value: "single" },
       ]);
-      if (!pick) return;
       if (pick === "series") {
-        const newStart = shiftIsoDays(current.startsAt, delta);
-        const shifted: CalendarEvent = {
-          ...current,
-          startsAt: newStart,
-          endsAt: current.endsAt ? shiftIsoDays(current.endsAt, delta) : undefined,
-          repeats: { rule: rebaseRuleOnMove(current.repeats.rule, parseLocal(newStart)) },
-        };
-        await this.saveEventsList([shifted]);
-      } else {
-        // 仅此实例:原实例 EXDATE 排除,目标日新建同内容单次日程
-        const master: CalendarEvent = {
-          ...current,
-          skippedDates: [...new Set([...(current.skippedDates ?? []), fromDay])],
-        };
-        const override: CalendarEvent = {
-          ...current,
-          id: crypto.randomUUID() + "@myagenda",
-          repeats: undefined,
-          recurrenceOverrides: undefined,
-          skippedDates: undefined,
-          startsAt: shiftIsoDays(occ.start, delta),
-          endsAt: occ.end ? shiftIsoDays(occ.end, delta) : undefined,
-        };
-        await this.saveEventsList([master, override]);
+        const masterRange = moveRange(current.startsAt, current.endsAt);
+        if (!masterRange || this.refuseExceptionalMonthShift(current)) return;
+        await this.saveEventsList([{
+          ...current, ...masterRange,
+          repeats: { rule: rebaseRuleOnMove(current.repeats.rule, parseLocal(masterRange.startsAt)) },
+        }], current.id);
+      } else if (pick === "single") {
+        await this.saveEventsList(planRecurringMove(current, occ.start, range.startsAt, range.endsAt, "single"));
       }
       return;
     }
-    const shifted: CalendarEvent = {
-      ...current,
-      startsAt: shiftIsoDays(current.startsAt, delta),
-      endsAt: current.endsAt ? shiftIsoDays(current.endsAt, delta) : undefined,
-    };
-    await this.saveEventsList([shifted]);
+    const range = moveRange(current.startsAt, current.endsAt);
+    if (range) await this.saveEventsList([{ ...current, ...range }]);
   }
 
   /** 删除日程:本地块移除 + 账本条目移除,同步时传播到服务器。 */
@@ -755,30 +783,16 @@ export default class MyAgendaPluginV2 extends Plugin {
   }
 
   /** 同步成功后补充今日缺失条目，保留已有条目和勾选状态 */
-  private async refreshTodayInjection(): Promise<void> {
+  private async refreshTodayInjection(onStartup = false): Promise<void> {
     if (!this.settings.injectEnabled) return;
     const name = dateKey(new Date()) + ".md";
     const found = this.app.vault.getMarkdownFiles().find((f) => f.name === name && this.inInjectScope(f.path));
     if (!found) return;
     try {
+      if (onStartup && !(await this.app.vault.cachedRead(found)).includes(this.settings.injectMarker)) return;
       await this.injectIntoFile(found, false);
     } catch (e) {
-      console.error("[myagenda-v2] injection refresh skipped", e);
-    }
-  }
-
-  /** 启动兜底:日记在插件加载前已建(创建事件已错过)→ 主动补充缺失条目 */
-  private async catchUpInjection(): Promise<void> {
-    if (!this.settings.injectEnabled) return;
-    const name = dateKey(new Date()) + ".md";
-    const found = this.app.vault.getMarkdownFiles().find((f) => f.name === name && this.inInjectScope(f.path));
-    if (!found) return;
-    try {
-      const content = await this.app.vault.cachedRead(found);
-      if (!content.includes(this.settings.injectMarker)) return;
-      await this.injectIntoFile(found, false);
-    } catch (e) {
-      console.error("[myagenda-v2] injection catch-up skipped", e);
+      console.error("[myagenda] injection refresh skipped", e);
     }
   }
 

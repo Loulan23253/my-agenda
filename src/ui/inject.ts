@@ -47,7 +47,7 @@ export function buildInjectList(occs: Occurrence[]): InjectItem[] {
 function normalizeItems(items: InjectItem[]): InjectItem[] {
   const seen = new Map<string, InjectItem>();
   for (const it of items) {
-    const key = it.title + "|" + (it.startTime ?? "");
+    const key = injectionKey(it);
     if (!seen.has(key)) seen.set(key, it);
   }
   return [...seen.values()].sort((a, b) => {
@@ -71,17 +71,6 @@ export interface InjectFormat {
 
 export type InjectStatus = "injected" | "cleared" | "no-events" | "no-marker" | "skipped";
 
-/** 从旧注入行提取 "时刻前缀+标题" 键(剥掉勾选框/📍/🏷️),用于重建时保留勾选状态。 */
-function checkedKeysFrom(oldBlock: string[]): Set<string> {
-  const keys = new Set<string>();
-  for (const line of oldBlock) {
-    const m = /^(?:>[ \t]*){1,2}-\s*\[x\]\s+(.*)$/i.exec(line.trim()); // 兼容历史 >>(保留);新前缀由 itemKey 侧无关
-    if (!m) continue;
-    keys.add(itemKey(m[1].replace(/\s*[📍🏷].*$/u, "").trimEnd()));
-  }
-  return keys;
-}
-
 function itemKey(text: string): string {
   const clean = text.replace(ITEM_MARK, "").replace(EVENT_MARK, "").replace(INSTANCE_MARK, "").replace(/\s*[📍🏷].*$/u, "").trim();
   const m = /^(\d{1,2}):(\d{2})(?:\s+(AM|PM))?(?:-\d{1,2}:\d{2}(?:\s+(?:AM|PM))?)?\s+(.*)$/i.exec(clean);
@@ -91,6 +80,21 @@ function itemKey(text: string): string {
   return `${String(hour).padStart(2, "0")}:${m[2]}|${m[4]}`;
 }
 
+function itemTextKey(it: InjectItem): string {
+  return itemKey(`${!it.allDay && it.startTime ? it.startTime + " " : ""}${it.title}`);
+}
+
+/** Stable action keys distinguish calendars and recurring instances with identical labels. */
+function injectionKey(it: InjectItem): string {
+  if (it.instanceKey) return JSON.stringify(["instance", it.instanceKey]);
+  if (it.eventId) return JSON.stringify(["event", it.eventId]);
+  return itemTextKey(it);
+}
+
+function rowTextKey(row: string): string {
+  return itemKey(row.trim().replace(INJECT_ROW, "").replace(/^\[[^\]]*\]\s*/, ""));
+}
+
 export interface InjectedTask {
   line?: number;
   key: string;
@@ -98,6 +102,19 @@ export interface InjectedTask {
   label: string;
   eventId?: string;
   instanceKey?: string;
+}
+
+function sameTask(task: InjectedTask, other: { key: string; row?: string; eventId?: string; instanceKey?: string }): boolean {
+  if (task.instanceKey && other.instanceKey) return task.instanceKey === other.instanceKey;
+  if (task.eventId && other.eventId) return task.eventId === other.eventId;
+  // Historical rows without an identity can only be matched by their visible text.
+  return rowTextKey(task.row) === (other.row === undefined ? other.key : rowTextKey(other.row));
+}
+
+function matchingTask(tasks: InjectedTask[], task: InjectedTask, used: Set<number>): number {
+  const available = (old: InjectedTask, i: number) => !used.has(i) && sameTask(old, task);
+  const identified = tasks.findIndex((old, i) => !!(old.instanceKey || old.eventId) && !!(task.instanceKey || task.eventId) && available(old, i));
+  return identified >= 0 ? identified : tasks.findIndex(available);
 }
 
 function decode(s: string): string | undefined {
@@ -128,13 +145,17 @@ function injectionRows(content: string, marker: string): { lines: string[]; from
   if (!match) return undefined;
   const lines = content.split("\n");
   const from = content.slice(0, match.index).split("\n").length;
+  return { lines, from, to: injectionEnd(lines, from) };
+}
+
+function injectionEnd(lines: string[], from: number): number {
   let to = from;
   for (let i = from; i < lines.length; i++) {
     const row = lines[i].trim();
     if (row.includes(INJECT_MARK) || INJECT_ROW.test(row) || SKIP_MARK.test(row)) to = i + 1;
     else if (row !== "" && !/^>\s*$/.test(row)) break;
   }
-  return { lines, from, to };
+  return to;
 }
 
 function skippedTask(row: string): InjectedTask | undefined {
@@ -156,7 +177,7 @@ export function listInjectedTasks(content: string, marker: string, items: Inject
   if (!block) return [];
   const rows = block.lines.slice(block.from, block.to);
   const legacy = rows.some((row) => row.includes(INJECT_MARK)) || content.match(markerRe(marker))?.[0].includes(INJECT_MARK);
-  const keys = new Set(items.map((it) => itemKey(`${!it.allDay && it.startTime ? it.startTime + " " : ""}${it.title}`)));
+  const keys = new Set(items.map(itemTextKey));
   return rows.map((row, index) => ({ row, line: block.from + index })).filter(({ row }) => INJECT_ROW.test(row.trim()))
     .map(({ row, line }) => ({ ...taskFromRow(row), line })).filter((task) => injectedTaskKey(task.row) !== undefined || (legacy && keys.has(task.key)));
 }
@@ -174,7 +195,7 @@ export function skipInjectedTask(content: string, marker: string, key: string, i
   const task = listInjectedTasks(content, marker, items).find((task) => task.key === key);
   if (!block || !task) return content;
   const index = block.lines.findIndex((row, i) => i >= block.from && i < block.to && row === task.row);
-  const item = items.find((it) => itemKey(`${!it.allDay && it.startTime ? it.startTime + " " : ""}${it.title}`) === task.key);
+  const item = items.find((it) => sameTask(task, { ...it, key: itemTextKey(it) }));
   block.lines[index] = `> <!--ag2-skipped:${encodeURIComponent(JSON.stringify({ key: task.key, row: task.row,
     eventId: task.eventId ?? item?.eventId, instanceKey: task.instanceKey ?? item?.instanceKey,
   }))}-->`;
@@ -187,7 +208,7 @@ export function restoreSkippedTask(content: string, marker: string, key: string)
   const index = block.lines.findIndex((row, i) => i >= block.from && i < block.to && skippedTask(row)?.key === key);
   if (index < 0) return content;
   const task = skippedTask(block.lines[index])!;
-  const exists = block.lines.slice(block.from, block.to).some((row) => INJECT_ROW.test(row.trim()) && taskFromRow(row).key === key);
+  const exists = block.lines.slice(block.from, block.to).some((row) => INJECT_ROW.test(row.trim()) && sameTask(task, taskFromRow(row)));
   if (exists) block.lines.splice(index, 1);
   else block.lines[index] = task.row;
   return block.lines.join("\n");
@@ -205,36 +226,54 @@ export function applyInjection(
   const markerLine = content.slice(start, lineEnd).replace(new RegExp(">?\\s*" + escapeRe(INJECT_MARK) + "\\s*$"), "");
 
   const after = content.slice(lineEnd === content.length ? content.length : lineEnd + 1).split("\n");
-  let keep = 0;
-  for (let i = 0; i < after.length; i++) {
-    const trimmed = after[i].trim();
-    if (trimmed.includes(INJECT_MARK) || INJECT_ROW.test(trimmed) || SKIP_MARK.test(trimmed)) keep = i + 1;
-    else if (trimmed !== "" && !/^>\s*$/.test(trimmed)) break;
-  }
-  const rest = after.slice(keep).join("\n").replace(/^\n+/, "");
-  const skipped = listSkippedTasks(content, opts.marker);
-  const sameTask = (task: InjectedTask, other: { key: string; eventId?: string; instanceKey?: string }) =>
-    task.instanceKey && other.instanceKey ? task.instanceKey === other.instanceKey :
-      task.eventId && other.eventId ? task.eventId === other.eventId : task.key === other.key;
+  const keep = injectionEnd(after, 0);
+  const skipped = after.slice(0, keep).flatMap(row => skippedTask(row) ?? []);
   // iCloud 合并可能让隐藏标记与旧可见行同时出现；只清理已明确跳过的插件行。
   const oldBlock = after.slice(0, keep).filter((row) => {
-    if (!INJECT_ROW.test(row.trim())) return true;
+    if (!skipped.length || !INJECT_ROW.test(row.trim())) return true;
     const task = taskFromRow(row);
     return !skipped.some((hidden) => (injectedTaskKey(row) !== undefined || hidden.row === row) && sameTask(hidden, task));
   });
   const removedSkipped = oldBlock.length !== keep;
   const cleanedContent = removedSkipped ? content.slice(0, lineEnd) + "\n" + [...oldBlock, ...after.slice(keep)].join("\n") : content;
   const allItems = normalizeItems(opts.items);
-  const list = allItems.filter((it) => !skipped.some((task) => sameTask(task, {
-    ...it, key: itemKey(`${!it.allDay && it.startTime ? it.startTime + " " : ""}${it.title}`),
+  let list = allItems.filter((it) => !skipped.some((task) => sameTask(task, {
+    ...it, key: itemTextKey(it),
   })));
-  const incomingKeys = new Set(allItems.map((it) => itemKey(`${!it.allDay && it.startTime ? it.startTime + " " : ""}${it.title}`)));
-  const hasLegacyMarker = oldBlock.some((line) => line.includes(INJECT_MARK)) || mm[0].includes(INJECT_MARK);
-  // 新条目逐行标记归属。历史无逐行标记的内容，只接管能与当前日程匹配的行。
+  const append = !opts.force && keep > 0;
+  // The common case is reopening an unchanged diary. Match identity markers before
+  // generating any replacement text. Leave legacy and ambiguous matches to sameTask.
+  if (append && list.length) {
+    const byInstance = new Set<string>();
+    const remaining: InjectedTask[] = [];
+    const exact = list.every(it => !!it.instanceKey);
+    for (const row of oldBlock) {
+      if (!INJECT_ROW.test(row.trim())) continue;
+      const encoded = exact && INSTANCE_MARK.exec(row)?.[1];
+      const instance = encoded && decode(encoded);
+      if (instance) byInstance.add(instance);
+      else remaining.push(taskFromRow(row));
+    }
+    const used = new Set<number>();
+    if (exact) list = list.filter(it => !byInstance.has(it.instanceKey!));
+    if (remaining.length) list = list.filter(it => {
+      const prefix = !it.allDay && it.startTime && !/^\d{1,2}:\d{2}/.test(it.title) ? it.startTime + " " : "";
+      const index = matchingTask(remaining, { ...it, key: injectionKey(it), row: prefix + it.title, label: it.title }, used);
+      if (index < 0) return true;
+      used.add(index);
+      return false;
+    });
+  }
+  if (append && !list.length) return { content: cleanedContent, status: removedSkipped ? "cleared" : "skipped" };
+  const rest = append ? "" : after.slice(keep).join("\n").replace(/^\n+/, "");
+  const incomingKeys = new Set(append ? [] : allItems.map(itemTextKey));
+  const hasLegacyMarker = !append && (oldBlock.some(line => line.includes(INJECT_MARK)) || mm[0].includes(INJECT_MARK));
   const owned = (line: string) => line.includes("<!--ag2-item:") ||
-    (hasLegacyMarker && INJECT_ROW.test(line.trim()) && incomingKeys.has(itemKey(line.trim().replace(INJECT_ROW, "").replace(/^\[[^\]]*\]\s*/, ""))));
-  const preserved = oldBlock.filter((line) => !owned(line) && !line.includes(INJECT_MARK)).join("\n");
-  const checked = opts.preserveChecked ? checkedKeysFrom(oldBlock) : new Set<string>();
+    (hasLegacyMarker && INJECT_ROW.test(line.trim()) && incomingKeys.has(rowTextKey(line)));
+  const preserved = append ? "" : oldBlock.filter(line => !owned(line) && !line.includes(INJECT_MARK)).join("\n");
+  const checked = !append && opts.preserveChecked
+    ? oldBlock.filter(row => /^(?:>[ \t]*){1,2}-\s*\[x\]\s/i.test(row.trim())).map(taskFromRow)
+    : [];
   if (list.length === 0) {
     if (opts.force && (keep > 0 || content.includes(INJECT_MARK)))
       return { content: content.slice(0, start) + markerLine + "\n" + preserved + (preserved && rest ? "\n\n" : "") + rest, status: "cleared" };
@@ -247,6 +286,7 @@ export function applyInjection(
     return `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h >= 12 ? "PM" : "AM"}`;
   };
   const lines = [">" + INJECT_MARK];
+  const checkedUsed = new Set<number>();
   for (const it of list) {
     let time = "";
     if (!it.allDay && it.startTime && !/^\d{1,2}:\d{2}/.test(it.title)) {
@@ -258,18 +298,16 @@ export function applyInjection(
     }
     const place = it.place && fmt.place ? "📍" + it.place + " " : "";
     const cat = it.category && fmt.category ? "🏷️" + it.category + " " : "";
-    const box = fmt.checkbox ? (checked.has(itemKey(`${time}${it.title}`.trimEnd())) ? "[x]" : "[ ]") : "";
+    const checkedIndex = !checked.length ? -1 : matchingTask(checked, { ...it, key: injectionKey(it), row: `${it.startTime ?? ""} ${it.title}`, label: it.title }, checkedUsed);
+    if (checkedIndex >= 0) checkedUsed.add(checkedIndex);
+    const box = fmt.checkbox ? (checkedIndex >= 0 ? "[x]" : "[ ]") : "";
     const pfx = `${fmt.prefix}- ${box ? box + " " : ""}`;
-    lines.push(`${pfx}${time}${it.title} ${place}${cat}`.trimEnd() + ` <!--ag2-item:${encodeURIComponent(itemKey(`${time}${it.title}`))}-->` +
+    lines.push(`${pfx}${time}${it.title} ${place}${cat}`.trimEnd() + ` <!--ag2-item:${encodeURIComponent(injectionKey(it))}-->` +
       (it.eventId ? ` <!--ag2-event:${encodeURIComponent(it.eventId)}-->` : "") +
       (it.instanceKey ? ` <!--ag2-instance:${encodeURIComponent(it.instanceKey)}-->` : ""));
   }
-  if (!opts.force && keep > 0) {
-    const existing = new Set(oldBlock.filter((line) => INJECT_ROW.test(line.trim())).map((line) =>
-      itemKey(line.trim().replace(INJECT_ROW, "").replace(/^\[[^\]]*\]\s*/, "")),
-    ));
-    const added = lines.slice(1).filter((line) => !existing.has(itemKey(line.replace(INJECT_ROW, "").replace(/^\[[^\]]*\]\s*/, ""))));
-    if (!added.length) return { content: cleanedContent, status: removedSkipped ? "cleared" : "skipped" };
+  if (append) {
+    const added = lines.slice(1);
     // 原有条目（包括勾选、用户编辑和顺序）保持原样，只在块尾补新条目。
     const tail = after.slice(keep).join("\n");
     const head = content.slice(0, lineEnd) + "\n" + oldBlock.join("\n");

@@ -17,6 +17,7 @@ const context = await esbuild.context({
   treeShaking: true,
   logLevel: "info",
   outfile: "main.js",
+  charset: "utf8",
   minify: prod,
 });
 

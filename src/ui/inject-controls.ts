@@ -10,6 +10,16 @@ export interface InjectionActions {
   restore(path: string, key?: string): Promise<void>;
 }
 
+// Preserve the original duplicate-label policy without rescanning every row for each button.
+function uniqueBy<T>(rows: T[], label: (row:T)=>string) {
+  const index = new Map<string,T | undefined>();
+  for (const row of rows) {
+    const key = label(row);
+    index.set(key, index.has(key) ? undefined : row);
+  }
+  return index;
+}
+
 function actionButton(doc: Document, label: string, title: string, action: () => Promise<void>): HTMLButtonElement {
   const button = doc.createDocumentFragment().createEl('button');
   button.type = 'button';
@@ -69,13 +79,12 @@ export function decorateInjectedPreview(
     copy.querySelectorAll('ul, ol, button, input, .ag2-inject-restore').forEach((node) => node.remove());
     return normalize(copy.textContent ?? '');
   };
-  const labels = lis.map(ownText);
+  const labels = uniqueBy(lis, ownText);
+  const rows = uniqueBy(allListLines, ({row}) => visibleLabel(row.replace(/^(?:\s*>\s*)*\s*[-*+]\s+(?:\[[^\]]*\]\s*)?/, '').replace(/\s*<!--.*?-->/g, '')));
   for (const task of tasks) {
     const label = visibleLabel(task.label);
-    const candidates = lis.filter((_li, i) => labels[i] === label);
-    const sourceMatches = allListLines.filter(({ row }) => visibleLabel(row.replace(/^(?:\s*>\s*)*\s*[-*+]\s+(?:\[[^\]]*\]\s*)?/, '').replace(/\s*<!--.*?-->/g, '')) === label);
-    // Tasks 会排序，不能依赖 DOM 顺序。同名手写项等情况无法确认归属时不放按钮。
-    const li = candidates.length === 1 && sourceMatches.length === 1 ? candidates[0] : undefined;
+    // Tasks can reorder rows. Do not guess ownership when either label is ambiguous.
+    const li = rows.get(label) && labels.get(label);
     if (!li) continue;
     const existing = li.querySelector<HTMLButtonElement>(':scope > .ag2-inject-action');
     if (existing?.dataset.ag2Key === task.key) continue;

@@ -4,7 +4,8 @@
  * 写入一律产出 v2 干净格式。
  */
 import type { CalendarEvent } from "../model/event";
-import { MONTH_FILE_RE, parseMonthlyNote, blockToEvent, serializeBlock, type NoteBlock } from "./note-format";
+import { MONTH_FILE_RE, monthlySectionHeadings, parseMonthlyNote, blockToEvent, serializeBlock, type NoteBlock } from "./note-format";
+import { MonthlyBlocks } from "./monthly-blocks";
 import type { KeyValueFileIO } from "./io";
 
 export function monthOf(startsAt: string): string {
@@ -34,7 +35,7 @@ export interface LoadedMonthData {
 
 /** Keep raw sections so that unrelated Markdown survives byte-for-byte. */
 function sections(text: string) {
-  const headings = [...text.matchAll(/^##[^\S\r\n]+[^\r\n]+(?=\r?$)/gm)];
+  const headings = [...monthlySectionHeadings(text)];
   return {
     prefix: text.slice(0, headings[0]?.index ?? text.length),
     blocks: headings.map((h, i) => {
@@ -71,6 +72,7 @@ function checkTargets(current: string, original: string | undefined, ids: Readon
 }
 
 export class MonthlyNoteStore {
+  private readonly parsed = new MonthlyBlocks();
   constructor(
     private readonly io: KeyValueFileIO,
     private readonly folder: string,
@@ -95,29 +97,35 @@ export class MonthlyNoteStore {
     const duplicateMonths: Record<string, number> = {};
     let duplicates = 0;
     const seen = new Set<string>();
-    for (const path of await this.listMonthPaths()) {
-      const text = await this.io.readText(path);
-      if (text === null) continue;
-      originals.set(path, text);
-      const file = path.slice(path.lastIndexOf("/") + 1);
-      const { blocks } = parseMonthlyNote(text);
-      for (const b of blocks) {
-        const ev = blockToEvent(b);
-        if (!ev) {
-          if (eventLike(b)) unreadable.push({ file, heading: b.heading });
-          continue;
+    // Bounded reads. Process in path order even when iCloud finishes them out of order.
+    const paths = await this.listMonthPaths();
+    this.parsed.prune(paths);
+    for (let offset = 0; offset < paths.length; offset += 4) {
+      const batch = paths.slice(offset, offset + 4);
+      const texts = await Promise.all(batch.map(path => this.io.readText(path)));
+      for (const [index, path] of batch.entries()) {
+        const text = texts[index];
+        if (text === null) { this.parsed.drop(path); continue; }
+        originals.set(path, text);
+        const file = path.slice(path.lastIndexOf("/") + 1);
+        for (const b of this.parsed.read(path, text)) {
+          const ev = blockToEvent(b);
+          if (!ev) {
+            if (eventLike(b)) unreadable.push({ file, heading: b.heading });
+            continue;
+          }
+          // 跨月残留的同 id 块只认最早一份(全量写回时另一份会被清掉)
+          if (seen.has(ev.id)) {
+            duplicates++;
+            duplicateMonths[file] = (duplicateMonths[file] ?? 0) + 1;
+            continue;
+          }
+          seen.add(ev.id);
+          events.push(ev);
+          const href = b.fields["href"];
+          const etag = b.fields["etag"];
+          if (href || etag) legacy[ev.id] = { href, etag };
         }
-        // 跨月残留的同 id 块只认最早一份(全量写回时另一份会被清掉)
-        if (seen.has(ev.id)) {
-          duplicates++;
-          duplicateMonths[file] = (duplicateMonths[file] ?? 0) + 1;
-          continue;
-        }
-        seen.add(ev.id);
-        events.push(ev);
-        const href = b.fields["href"];
-        const etag = b.fields["etag"];
-        if (href || etag) legacy[ev.id] = { href, etag };
       }
     }
     return { events, legacy, skipped: unreadable.length, duplicates, duplicateMonths, unreadable, originals };

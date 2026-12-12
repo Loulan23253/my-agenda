@@ -6,6 +6,7 @@
  */
 import type { CalendarEvent } from "../model/event";
 import { dateKey, parseLocal, shiftIsoDays } from "../kernel/dates";
+import { hasVariableClock } from "./recurrence-exdates";
 import { rebaseRuleOnMove } from "./recurrence-rebase";
 
 export type RecurMovePick = "series" | "single";
@@ -29,9 +30,9 @@ export function planRecurringMove(
       repeats: { rule: rebaseRuleOnMove(current.repeats!.rule, parseLocal(startsAt)) },
     }];
   }
-  const occDay = dateKey(parseLocal(occStart));
+  const skip = !current.isAllDay && hasVariableClock(current.repeats?.rule) ? occStart : occStart.slice(0, 10);
   return [
-    { ...current, skippedDates: [...new Set([...(current.skippedDates ?? []), occDay])] },
+    { ...current, skippedDates: [...new Set([...(current.skippedDates ?? []), skip])] },
     {
       ...current,
       id: crypto.randomUUID() + "@myagenda",

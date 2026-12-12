@@ -23,9 +23,18 @@ export function toLocalIso(d: Date): string {
 export function shiftIsoDays(iso: string, days: number): string {
   const d = parseLocal(iso);
   d.setDate(d.getDate() + days);
-  const p = (n: number) => String(n).padStart(2, "0");
-  const date = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-  return iso.includes("T") ? `${date}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}` : date;
+  return iso.includes("T") ? toLocalIso(d) : dateKey(d);
+}
+
+/** Month DnD moves the written civil date, not the instant. UTC is used only
+ * for calendar arithmetic. Local round-trip permits a repeated floating time
+ * but rejects a missing date/hour rather than persisting Date's normalization. */
+export function shiftMonthWallTime(iso: string, days: number): string | null {
+  const civil = new Date(iso + "Z");
+  civil.setUTCDate(civil.getUTCDate() + days);
+  if (!Number.isFinite(civil.getTime())) return null;
+  const intended = civil.toISOString().slice(0, -5);
+  return toLocalIso(new Date(intended)) === intended ? intended : null;
 }
 
 export function parseLocal(s: string): Date {

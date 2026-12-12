@@ -101,29 +101,6 @@ export function parseMonthlyNote(text: string): ParsedMonthlyNote {
 
 /** v2 字段名(与 v1 的 uid/start/end/all_day 有意不同,便于区分来源)。 */
 const V2_KEYS = ["id", "starts", "ends", "allday", "tz", "place", "category", "organizer", "attendees", "url", "repeat", "skip", "remind", "status", "overrides", "recurrence_id"] as const;
-/** v1 遗留字段名 → v2 含义(迁移器只读取,不再写回)。 */
-const V1_ALIASES: Record<string, string> = {
-  uid: "id",
-  start: "starts",
-  end: "ends",
-  all_day: "allday",
-  tz: "tz",
-  location: "place",
-  category: "category",
-  rrule: "repeat",
-  exdates: "skip",
-  reminder: "remind",
-  reminders: "remind",
-};
-
-function readField(fields: Record<string, string>, v2key: string): string | undefined {
-  if (V2_KEYS.includes(v2key as (typeof V2_KEYS)[number]) && fields[v2key] !== undefined) return fields[v2key];
-  for (const [v1, mapped] of Object.entries(V1_ALIASES)) {
-    if (mapped === v2key && fields[v1] !== undefined) return fields[v1];
-  }
-  return undefined;
-}
-
 function unescapeText(s: string): string {
   return s.replace(/\\(\\|n)/g, (_m, c) => (c === "n" ? "\n" : "\\"));
 }
@@ -132,13 +109,36 @@ function escapeText(s: string): string {
   return s.replace(/\\/g, "\\\\").replace(/\r?\n/g, "\\n");
 }
 
+/** Exact raw-section matcher used by the monthly writer. A new iterator each time
+ * keeps it safe to query while another caller is collecting section offsets.
+ */
+export function monthlySectionHeadings(text: string) {
+  return text.matchAll(/^##[^\S\r\n]+[^\r\n]+(?=\r?$)/gm);
+}
+
+/** An otherwise literal note must not introduce an event boundary at its start.
+ * The update splitter and read parser can disagree for lone CR or Unicode line
+ * separators. Preserve those characters, and use only the existing decoder:
+ * its usual trim removes one encoded leading newline. Do not partially mask
+ * a separate interior raw boundary: the old codec cannot escape it losslessly.
+ */
+function encodeNoteBody(notes: string): string {
+  const body = escapeText(notes);
+  if (!body.startsWith("##")) return body;
+  if (!HEADING.test(body) && monthlySectionHeadings(body).next().value?.index !== 0) return body;
+  const protectedBody = "\\n" + body;
+  return monthlySectionHeadings(protectedBody).next().done ? protectedBody : body;
+}
+
 /** 从一个笔记块还原事件(容错 v1/v2 两种字段来源)。不完整(id 或 starts 缺失)返回 null。 */
 export function blockToEvent(block: NoteBlock): CalendarEvent | null {
-  const id = readField(block.fields, "id");
-  const starts = readField(block.fields, "starts");
+  // Resolve legacy names at the field that owns them. Empty v2 values still win.
+  const f = block.fields;
+  const id = f.id ?? f.uid;
+  const starts = f.starts ?? f.start;
   if (!id || !starts) return null;
-  const ends = readField(block.fields, "ends");
-  const allDayRaw = readField(block.fields, "allday");
+  const ends = f.ends ?? f.end;
+  const allDayRaw = f.allday ?? f.all_day;
   const allday = allDayRaw !== undefined ? allDayRaw === "true" : !starts.includes("T");
   const ev: CalendarEvent = {
     id,
@@ -148,26 +148,26 @@ export function blockToEvent(block: NoteBlock): CalendarEvent | null {
     startsAt: starts,
     // 历史数据可能存有"结束<=开始"(跨午夜取模 bug):加载即归一化,渲染与推送都用合法值
     endsAt: ends && !allday && ends <= starts ? normalizeEnd(starts, ends) : ends,
-    status: readField(block.fields, "status") || undefined,
+    status: f.status || undefined,
     isAllDay: allday,
   };
-  const tz = readField(block.fields, "tz");
+  const tz = f.tz;
   if (tz) ev.timeZone = tz;
-  const place = readField(block.fields, "place");
+  const place = f.place ?? f.location;
   if (place) ev.place = place;
-  const cat = readField(block.fields, "category");
+  const cat = f.category;
   if (cat) ev.category = cat;
-  const organizer = readField(block.fields, "organizer");
+  const organizer = f.organizer;
   if (organizer) ev.organizer = organizer;
-  const attendees = readField(block.fields, "attendees");
+  const attendees = f.attendees;
   if (attendees) ev.attendees = attendees.split(",").map((x) => x.trim()).filter(Boolean);
-  const url = readField(block.fields, "url");
+  const url = f.url;
   if (url) ev.url = url;
-  const repeat = readField(block.fields, "repeat");
+  const repeat = f.repeat ?? f.rrule;
   if (repeat) ev.repeats = { rule: repeat };
-  const recurrenceId = readField(block.fields, "recurrence_id");
+  const recurrenceId = f.recurrence_id;
   if (recurrenceId) ev.recurrenceId = recurrenceId;
-  const overrides = readField(block.fields, "overrides");
+  const overrides = f.overrides;
   if (overrides) {
     try {
       const parsed: unknown = JSON.parse(overrides);
@@ -180,9 +180,9 @@ export function blockToEvent(block: NoteBlock): CalendarEvent | null {
       }
     } catch { return null; }
   }
-  const skip = readField(block.fields, "skip");
+  const skip = f.skip ?? f.exdates;
   if (skip) ev.skippedDates = skip.split(",").map((x) => x.trim()).filter(Boolean);
-  const remind = readField(block.fields, "remind");
+  const remind = f.remind ?? f.reminder ?? f.reminders;
   if (remind) {
     const nums = remind.split(",").map((x) => Number.parseInt(x.trim(), 10)).filter((n) => Number.isFinite(n));
     if (nums.length) ev.reminderMinutes = nums;
@@ -245,7 +245,7 @@ export function serializeBlock(ev: CalendarEvent, existing?: NoteBlock): string 
   const heading = eventHeading(ev);
   const fieldLines = order.map((k) => `- ${k}:: ${fields[k]}`);
   for (const k of passthrough) fieldLines.push(`- ${k}:: ${existing!.fields[k]}`);
-  const prose = ev.notes ? `\n\n${escapeText(ev.notes)}` : "";
+  const prose = ev.notes ? `\n\n${encodeNoteBody(ev.notes)}` : "";
   let out = `## ${heading}`;
   if (fieldLines.length) out += `\n${fieldLines.join("\n")}`;
   out += prose;
