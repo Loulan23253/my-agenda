@@ -6,7 +6,7 @@ MyAgenda 0.10.22
 - 保留此前的编辑器、时间识别、拖动、提醒和重复例外修复。
 - 8,442 项离线检查、842 组计算对照及 72 次月历操作回放通过。
 - 相比上一份本地构建，模拟月历重开约快 3 倍，翻月约快 4 倍，编辑后刷新约快 10 倍。测量不包含磁盘、网络及真实设备绘制，实际体验因环境而异。
-- 主程序比 the previous local build 增大约 1.22%。桌面和手机真实环境仍需使用验证。
+- 主程序比上一份本地构建 增大约 1.22%。桌面和手机真实环境仍需使用验证。
 
 Month cells and event pills are reused across refreshes, keeping focus, expanded days and current event bindings. Monthly note parsing reuses unchanged content while retaining fresh reads and independent snapshots. Simple yearly recurrences seek directly to the requested year.
 
